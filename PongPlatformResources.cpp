@@ -10,6 +10,7 @@
 #include "QcomSmem.h"
 #include "ThorModemCmdDb.h"
 #include "ThorModemAoss.h"
+#include "ThorModemAossChannel.h"
 
 namespace {
 IOLock *powerLock, *smmuLeaseLock, *scmCallLock;
@@ -276,6 +277,79 @@ void thorModemAossPreflight()
         status.state, status.version, status.box, status.boxBytes, status.aopUp, status.appsUp);
 }
 
+/* Thor's stock FDT routes AOSS messages to IPCC (0,0). Poll the shared
+ * descriptor for ACKs, so this owner does not mask or clear receiver IRQs. */
+void thorModemAossOpenChannel()
+{
+    static unsigned attempted;
+    unsigned idle = 0;
+    if (!__atomic_compare_exchange_n(&attempted, &idle, 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    constexpr uint64_t aossAddress = 0x0c300000;
+    constexpr uint64_t ipccAddress = 0x0ed18000;
+    constexpr uint32_t ipccBytes = 0x1000;
+    const auto map = [](uint64_t address, uint32_t bytes) -> IOMemoryMap * {
+        auto memory = IODeviceMemory::withRange(address, bytes);
+        if (!memory) {
+            return nullptr;
+        }
+        auto mapping = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
+        memory->release();
+        if (mapping && (!mapping->getVirtualAddress() || mapping->getLength() != bytes)) {
+            mapping->release();
+            return nullptr;
+        }
+        return mapping;
+    };
+    auto aossMap = map(aossAddress, kThorAossRamBytes);
+    auto ipccMap = aossMap ? map(ipccAddress, ipccBytes) : nullptr;
+    ThorAossChannelResult result{"map-failed", 0, 0};
+    if (aossMap && ipccMap) {
+        auto *regs = reinterpret_cast<volatile uint32_t *>(aossMap->getVirtualAddress());
+        auto *send = reinterpret_cast<volatile uint32_t *>(ipccMap->getVirtualAddress() + QCOM_IPCC_SEND);
+        const auto read = [regs](ThorAossSnapshot &out) {
+            ThorAossSnapshot samples[2]{};
+            for (auto &sample : samples) {
+                for (unsigned i = 0; i < sizeof(sample.words) / sizeof(sample.words[0]); ++i) {
+                    sample.words[i] = regs[i];
+                }
+                __asm__ volatile("dmb oshld" ::: "memory");
+            }
+            out = samples[1];
+            for (unsigned i = 0; i < sizeof(out.words) / sizeof(out.words[0]); ++i) {
+                if (samples[0].words[i] != out.words[i]) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const auto write = [regs](unsigned word, uint32_t value) {regs[word] = value;};
+        const auto kick = [send]() {
+            __asm__ volatile("dsb sy" ::: "memory");
+            *send = qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP);
+            __asm__ volatile("dsb oshst" ::: "memory");
+        };
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(250, kMillisecondScale, &deadline);
+        const auto wait = [deadline]() {
+            if (mach_absolute_time() >= deadline) {
+                return false;
+            }
+            IOSleep(1);
+            return mach_absolute_time() < deadline;
+        };
+        result = thorAossOpenChannel(read, write, kick, wait);
+        ipccMap->release();
+    }
+    if (aossMap) {
+        aossMap->release();
+    }
+    IOLog("THOR MODEM AOSS V177: state=%s ap-channel=0x%x ap-ack=0x%x mode=handshake-only\n",
+          result.state, result.apChannel, result.apAck);
+}
+
 void thorPas4Probe()
 {
     if (!pong_scm_call_lock()) {
@@ -426,6 +500,7 @@ extern "C" void pong_thor_rmtfs_preflight(void)
         thorPas4Probe();
         thorModemPowerPreflight();
         thorModemAossPreflight();
+        thorModemAossOpenChannel();
     }
 }
 
