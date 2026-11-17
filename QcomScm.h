@@ -7,6 +7,9 @@
 #include <stdint.h>
 
 #define QCOM_SCM_SVC_PIL 0x02u
+#define QCOM_SCM_SVC_INFO 0x06u
+#define QCOM_SCM_INFO_IS_CALL_AVAIL 0x01u
+#define QCOM_SCM_SMC64 (1u << 30)
 #define QCOM_SCM_PAS_INIT_IMAGE 0x01u
 #define QCOM_SCM_PAS_MEM_SETUP 0x02u
 #define QCOM_SCM_PAS_AUTH_AND_RESET 0x05u
@@ -16,11 +19,13 @@
 #define QCOM_SCM_RO 1u
 #define QCOM_SCM_RW 2u
 #define QCOM_SCM_INTERRUPTED 1    /* x0 of a call the secure world wants resumed (x6 carries its session) */
+#define QCOM_SCM_WAITQ_SLEEP 2    /* requires the vendor SCM waitqueue IRQ owner */
+#define QCOM_SCM_WAITQ_WAKE 3
 #define QCOM_SCM_V2_EBUSY (-12)   /* busy: retry after a pause */
 
 static inline uint32_t qcom_scm_fn(uint32_t svc, uint32_t cmd)
 {
-    return (1u << 30) /* SMC64 */ | (2u << 24) /* SiP */ | ((svc & 0xff) << 8) | (cmd & 0xff);
+    return QCOM_SCM_SMC64 | (2u << 24) /* SiP */ | ((svc & 0xff) << 8) | (cmd & 0xff);
 }
 /* Argument count in bits 3:0, the type of argument i in bits 5+2i:4+2i. */
 static inline uint32_t qcom_scm_args(unsigned count, unsigned t0, unsigned t1, unsigned t2)

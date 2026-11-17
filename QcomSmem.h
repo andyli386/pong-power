@@ -32,6 +32,10 @@ enum {
     QcomSmemExists = -5,
     QcomSmemNoSpace = -6,
     QcomSmemMissing = -7,
+    QcomSmemUnpublished = -8,
+    QcomSmemNoSignal = -9,
+    QcomSmemInvalidSignal = -10,
+    QcomSmemUnstable = -11,
 };
 
 /* The partition shared by the two hosts (QCOM_SMEM_HOST_GLOBAL twice for the global one). */
@@ -41,6 +45,11 @@ int qcom_smem_find(const QcomSmem *smem, const QcomSmemPartition *part, uint16_t
 /* Allocates an uncached item of size bytes (rounded up to 8). QcomSmemExists if it is there already (not an error for callers that
  * only need it to exist). Hardware mutex held by the caller. */
 int qcom_smem_alloc(const QcomSmem *smem, const QcomSmemPartition *part, uint16_t item, uint32_t size);
+
+/* Snapshot Thor's private APSS/MSS item 435 and decode slave-kernel bit 1. */
+int qcom_smem_mss_ready(const QcomSmem *smem, uint32_t *ready);
+/* Snapshot Thor's APSS-owned item 428 and decode master-kernel bit 0. */
+int qcom_smem_mss_host_stop(const QcomSmem *smem, uint32_t *stop);
 
 uint32_t qcom_smem_read32(const QcomSmem *smem, uint32_t offset);
 void qcom_smem_write32(const QcomSmem *smem, uint32_t offset, uint32_t value);

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "QcomSmem.h"
+#include "QcomSmp2p.h"
 
 #define TOC_MAGIC 0x434f5424u   /* "$TOC" */
 #define PART_MAGIC 0x54525024u  /* "$PRT" */
@@ -89,6 +90,175 @@ int qcom_smem_find(const QcomSmem *smem, const QcomSmemPartition *p, uint16_t it
         e -= bytes + header;
     }
     return QcomSmemMissing;
+}
+
+/* Walk only the snapshotted bounds, never a live free mark. */
+static int find_mss_uncached(const QcomSmem *smem, const QcomSmemPartition *part,
+    uint32_t end, uint16_t item, uint32_t *offset, uint32_t *length)
+{
+    uint32_t at = PART_HEADER;
+    for (unsigned count = 0; at < end; ++count) {
+        if (count >= 4096 || (at & 3) || !fits(at, ENTRY, end)) {
+            return QcomSmemCorrupt;
+        }
+        const uint32_t address = part->offset + at;
+        const uint32_t id = rd(smem, address);
+        const uint32_t bytes = rd(smem, address + 4);
+        const uint32_t pads = rd(smem, address + 8);
+        const uint64_t data = (uint64_t)at + ENTRY + (pads >> 16);
+        const uint32_t padding_data = pads & 0xffff;
+        if ((id & 0xffff) != CANARY || padding_data > bytes ||
+            (data & 3) || !fits(data, bytes, end)) {
+            return QcomSmemCorrupt;
+        }
+        if ((id >> 16) == item) {
+            *offset = part->offset + (uint32_t)data;
+            *length = bytes - padding_data;
+            return QcomSmemOk;
+        }
+        at = (uint32_t)data + bytes;
+    }
+    return QcomSmemMissing;
+}
+
+/* Cached SMEM entries grow downwards. The header slot immediately follows
+ * the payload and rounds up to the partition cacheline size. */
+static int find_mss_cached(const QcomSmem *smem, const QcomSmemPartition *part,
+    uint32_t cached, uint16_t item, uint32_t *offset, uint32_t *length)
+{
+    const uint32_t header = align_up(ENTRY, part->cacheline);
+    uint32_t high = part->size;
+    for (unsigned count = 0; high > cached; ++count) {
+        if (count >= 4096 || header > high - cached) {
+            return QcomSmemCorrupt;
+        }
+        const uint32_t at = high - header;
+        if (at & 3) {
+            return QcomSmemCorrupt;
+        }
+        const uint32_t address = part->offset + at;
+        const uint32_t id = rd(smem, address);
+        const uint32_t bytes = rd(smem, address + 4);
+        const uint32_t padding = rd(smem, address + 8) & 0xffff;
+        if ((id & 0xffff) != CANARY || padding > bytes ||
+            bytes > at - cached || (bytes & 3)) {
+            return QcomSmemCorrupt;
+        }
+        high = at - bytes;
+        if ((id >> 16) == item) {
+            *offset = part->offset + high;
+            *length = bytes - padding;
+            return QcomSmemOk;
+        }
+    }
+    return QcomSmemMissing;
+}
+
+static void smem_snapshot_barrier(void)
+{
+#if defined(__aarch64__) && defined(KERNEL)
+    __asm__ volatile("dmb oshld" ::: "memory");
+#endif
+}
+
+/* Read the 16-byte name with aligned MMIO accesses. Bytes after the NUL
+ * delimiter are padding and do not belong to the entry name. */
+static int mss_signal_name(const QcomSmem *smem, uint32_t at, const char *expected)
+{
+    for (unsigned word = 0; word < 4; ++word) {
+        uint32_t bytes = rd(smem, at + 4 * word);
+        for (unsigned byte = 0; byte < 4; ++byte, bytes >>= 8, ++expected) {
+            if ((uint8_t)bytes != (uint8_t)*expected) {
+                return 0;
+            }
+            if (!*expected) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int snapshot_mss_signal(const QcomSmem *smem, uint16_t item,
+    uint32_t expected_pids, const char *name, uint32_t bit, uint32_t *signal)
+{
+    if (!signal) {
+        return QcomSmemInvalidSignal;
+    }
+    *signal = 0;
+    QcomSmemPartition part;
+    int status = qcom_smem_partition(smem, QCOM_SMEM_HOST_APPS, 1, &part);
+    if (status) {
+        return status;
+    }
+    const uint32_t uncached = rd(smem, part.offset + 12);
+    const uint32_t cached = rd(smem, part.offset + 16);
+    if (uncached < PART_HEADER || uncached > cached || cached > part.size) {
+        return QcomSmemCorrupt;
+    }
+    smem_snapshot_barrier();
+    uint32_t data, bytes;
+    status = find_mss_uncached(smem, &part, uncached, item, &data, &bytes);
+    if (status == QcomSmemMissing) {
+        status = find_mss_cached(smem, &part, cached, item, &data, &bytes);
+    }
+    smem_snapshot_barrier();
+    if (rd(smem, part.offset + 12) != uncached || rd(smem, part.offset + 16) != cached) {
+        return QcomSmemUnstable;
+    }
+    if (status) {
+        return status;
+    }
+
+    const uint32_t header_bytes = 20, entry_bytes = 20;
+    if (bytes < header_bytes) {
+        return QcomSmemInvalidSignal;
+    }
+    const uint32_t magic = rd(smem, data);
+    const uint32_t version = rd(smem, data + 4);
+    if ((!magic && !version) || (magic == QCOM_SMP2P_MAGIC && !(version & 0xff))) {
+        return QcomSmemUnpublished;
+    }
+    smem_snapshot_barrier();
+    const uint32_t pids = rd(smem, data + 8);
+    const uint32_t counts = rd(smem, data + 12);
+    const uint32_t capacity = counts & 0xffff;
+    const uint32_t valid = counts >> 16;
+    if (magic != QCOM_SMP2P_MAGIC || (version & 0xff) != QCOM_SMP2P_VERSION ||
+        pids != expected_pids || !capacity || capacity > QCOM_SMP2P_MAX_ENTRIES ||
+        valid > capacity || !fits(header_bytes, valid * entry_bytes, bytes)) {
+        return QcomSmemInvalidSignal;
+    }
+
+    uint32_t matches = 0, value = 0;
+    for (uint32_t i = 0; i < valid; ++i) {
+        const uint32_t at = data + header_bytes + i * entry_bytes;
+        if (mss_signal_name(smem, at, name)) {
+            value = rd(smem, at + 16);
+            ++matches;
+        }
+    }
+    smem_snapshot_barrier();
+    if (rd(smem, data) != magic || rd(smem, data + 4) != version ||
+        rd(smem, data + 8) != pids || rd(smem, data + 12) != counts) {
+        return QcomSmemUnstable;
+    }
+    if (matches != 1) {
+        return matches ? QcomSmemInvalidSignal : QcomSmemNoSignal;
+    }
+    *signal = (value >> bit) & 1;
+    return QcomSmemOk;
+}
+
+int qcom_smem_mss_ready(const QcomSmem *smem, uint32_t *ready)
+{
+    // Thor Recovery DT: qcom,smem = <435 428>, APSS=0 and MSS=1.
+    return snapshot_mss_signal(smem, 435, 1, "slave-kernel", 1, ready);
+}
+
+int qcom_smem_mss_host_stop(const QcomSmem *smem, uint32_t *stop)
+{
+    return snapshot_mss_signal(smem, 428, 1u << 16, "master-kernel", 0, stop);
 }
 
 int qcom_smem_alloc(const QcomSmem *smem, const QcomSmemPartition *p, uint16_t item, uint32_t size)
