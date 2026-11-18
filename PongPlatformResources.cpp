@@ -104,14 +104,13 @@ static const char *mss_smp2p_state(int status)
 
 /* Snapshot existing MSS state after IOKit mapping is ready. This does not
  * negotiate SMP2P, ring an IPCC doorbell, or start the remote processor. */
-extern "C" void pong_thor_mss_probe(void)
+static const char *thorReadMss(int &hostStatus, uint32_t &stop, int &status, uint32_t &ready)
 {
     constexpr uint64_t address = 0x80900000;
     constexpr uint32_t size = 0x200000;
     auto memory = IODeviceMemory::withRange(address, size);
     if (!memory) {
-        IOLog("THOR MODEM V159: observation-only state=descriptor-failed\n");
-        return;
+        return "descriptor-failed";
     }
     auto map = memory->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
     memory->release();
@@ -119,14 +118,23 @@ extern "C" void pong_thor_mss_probe(void)
         if (map) {
             map->release();
         }
-        IOLog("THOR MODEM V159: observation-only state=map-failed\n");
-        return;
+        return "map-failed";
     }
     QcomSmem smem{reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()), size};
-    uint32_t ready = 0, stop = 0;
-    const int status = qcom_smem_mss_ready(&smem, &ready);
-    const int hostStatus = qcom_smem_mss_host_stop(&smem, &stop);
+    status = qcom_smem_mss_ready(&smem, &ready);
+    hostStatus = qcom_smem_mss_host_stop(&smem, &stop);
     map->release();
+    return nullptr;
+}
+
+extern "C" void pong_thor_mss_probe(void)
+{
+    uint32_t ready = 0, stop = 0;
+    int status, hostStatus;
+    if (const char *failure = thorReadMss(hostStatus, stop, status, ready)) {
+        IOLog("THOR MODEM V159: observation-only state=%s\n", failure);
+        return;
+    }
     IOLog("THOR SMP2P V174: direction=apss-to-mss item=428 entry=master-kernel state=%s status=%d stop_bit=%d\n",
         mss_smp2p_state(hostStatus), hostStatus, hostStatus == QcomSmemOk ? static_cast<int>(stop) : -1);
     IOLog("THOR SMP2P V174: direction=mss-to-apss item=435 entry=slave-kernel state=%s status=%d ready_bit=%d\n",
@@ -306,6 +314,7 @@ void thorModemAossOpenChannel()
     auto aossMap = map(aossAddress, kThorAossRamBytes);
     auto ipccMap = aossMap ? map(ipccAddress, ipccBytes) : nullptr;
     ThorAossChannelResult result{"map-failed", 0, 0};
+    uint64_t ackMs = 0;
     if (aossMap && ipccMap) {
         auto *regs = reinterpret_cast<volatile uint32_t *>(aossMap->getVirtualAddress());
         auto *send = reinterpret_cast<volatile uint32_t *>(ipccMap->getVirtualAddress() + QCOM_IPCC_SEND);
@@ -341,6 +350,7 @@ void thorModemAossOpenChannel()
             return mach_absolute_time() < deadline;
         };
         result = thorAossOpenChannel(read, write, kick, wait);
+        if (result.freshAck) ackMs = now();
         ipccMap->release();
     }
     if (aossMap) {
@@ -348,6 +358,20 @@ void thorModemAossOpenChannel()
     }
     IOLog("THOR MODEM AOSS V177: state=%s ap-channel=0x%x ap-ack=0x%x mode=handshake-only\n",
           result.state, result.apChannel, result.apAck);
+    if (result.freshAck) {
+        uint32_t ready = 0, stop = 0;
+        int status, hostStatus;
+        if (const char *failure = thorReadMss(hostStatus, stop, status, ready)) {
+            IOLog("THOR SMP2P V182: post-aoss-ack ack_ms=%llu sample_ms=%llu state=%s\n",
+                  (unsigned long long)ackMs, (unsigned long long)now(), failure);
+        } else {
+            IOLog("THOR SMP2P V182: post-aoss-ack ack_ms=%llu sample_ms=%llu "
+                  "item428=%s status428=%d stop_bit=%d item435=%s status435=%d ready_bit=%d\n",
+                  (unsigned long long)ackMs, (unsigned long long)now(),
+                  mss_smp2p_state(hostStatus), hostStatus, hostStatus == QcomSmemOk ? (int)stop : -1,
+                  mss_smp2p_state(status), status, status == QcomSmemOk ? (int)ready : -1);
+        }
+    }
 }
 
 void thorPas4Probe()

@@ -11,6 +11,7 @@ struct ThorAossChannelResult {
     const char *state;
     uint32_t apChannel;
     uint32_t apAck;
+    bool freshAck = false;
 };
 
 static bool thorAossClosed(uint32_t state)
@@ -74,7 +75,7 @@ static ThorAossChannelResult thorAossOpenChannel(Read read, Write write, Kick ki
             acknowledgedAop = true;
         }
         if (ack == kThorAossUp) {
-            return {"open-acked", channel, ack};
+            return {"open-acked", channel, ack, true};
         }
     } while (wait());
 
@@ -87,7 +88,7 @@ static ThorAossChannelResult thorAossOpenChannel(Read read, Write write, Kick ki
     }
     const uint32_t ack = current.words[kThorAossApChannelAck];
     if (ack == kThorAossUp) {
-        return {acknowledgedAop ? "open-acked-at-deadline" : "peer-ack-unadopted", kThorAossUp, ack};
+        return {acknowledgedAop ? "open-acked-at-deadline" : "peer-ack-unadopted", kThorAossUp, ack, acknowledgedAop};
     }
     if (!thorAossClosed(ack)) {
         return {"rollback-not-admitted", kThorAossUp, ack};
