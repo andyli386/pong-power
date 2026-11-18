@@ -56,12 +56,21 @@ int main()
     assert(arc.legacy(address[2],1,write) && log.back().second==3);
     assert(arc.legacy(0x50000,1,write) && log.back()==Command(0x50000,1));
 
+    // No extra high floor is invented when the AP has already established
+    // a lower baseline. The active modem minimum is applied to a later
+    // low request, while a higher vote is delivered at its requested level.
+    ThorModemArc low{};
+    assert(low.legacy(address[0],4,write));
+    auto raised=low.acquire(db,write);
+    assert(raised.acknowledged==7 && raised.level[0]==6 && !raised.inherited);
+    assert(low.legacy(address[0],7,write) && log.back().second==7);
+    assert(low.legacy(address[0],2,write) && log.back().second==6);
     ThorModemArc retry{};
     assert(retry.legacy(address[0],9,write)); log.clear();
     auto refuseXo=[&](uint32_t a,uint32_t v){log.emplace_back(a,v);return a!=address[2];};
     r=retry.acquire(db,refuseXo);
     assert(r.acknowledged==3 && r.sent==6 && std::strcmp(r.state,"vote-failed")==0);
-    assert(!retry.votes[2].known && retry.votes[2].floor==3);
+    assert(!retry.votes[2].known && retry.votes[2].retainedFloor==3);
     r=retry.acquire(db,write);
     assert(r.acknowledged==7 && r.inherited==3 && r.sent==4);
     for(unsigned i=0;i<3;++i) {

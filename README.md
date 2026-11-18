@@ -68,4 +68,4 @@ PAS4 元数据阶段，PongPower 通过已建立的 AOSS 通道请求 AOP 更新
 
 Thor 的签名元数据和 AP/MSS 通道预检均完成后，若本机 428 的 STOP 为 0 且远端 435 尚未发布，驱动通过同一 AOSS 邮箱发一次原厂 Cape 的 64 字节 modem `load_state=on` 请求。日志区分发布、AOP 清空邮箱和超时。未消费的请求仍由 AOP 持有；收到回执后保留本次启动的加载请求，后续由基带启动流程接管。本阶段并不执行 PAS4 认证。握手、DDR 和 modem 请求共用同一事务锁。若其他构建启用了独立 ADSP 邮箱所有者，Thor 发送路径自动退出。
 
-AOP 消费 modem 上电请求后，Thor 在共享 TCS4 的锁内为 CX、MSS 和 XO 保留本次启动所需的最低票。先用 CMD DB 核验三条 ARC 地址和实际等级；存在同一 APSS 所有者的已确认票时保留较高值，遇到未知基线时只允许请求该表的最高有效档。提交失败保留已确认的最低票，等待同一启动者接管。日志的 prior_ack、write_attempt、satisfied 掩码按 CX/MSS/XO 从低位排列；BCM 带宽和 PAS4 认证分别验收。
+AOP 消费 modem 上电请求后，Thor 在共享 TCS4 的锁内为 CX、MSS 和 XO 保留本次启动所需的最低票。先用 CMD DB 核验三条 ARC 地址和实际等级；存在同一 APSS 所有者的已确认票时保留较高值，遇到未知基线时只允许请求该表的最高有效档。提交失败保留已确认的最低票，等待同一启动者接管。日志的 prior_ack、write_attempt、satisfied 掩码按 CX/MSS/XO 从低位排列；modem_min 保留本机三项需求，cx/mss/xo 列出包含继承票的有效档位。GPU 与 WLAN 目前以无客户端标识的同一接口保留包括启动固件在内的共享父域最高档，因此单个较低请求没有解除这份继承票的所有权。BCM 带宽和 PAS4 认证分别验收。

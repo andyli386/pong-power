@@ -9,7 +9,9 @@ struct ThorModemArc {
     struct Vote {
         uint32_t address;
         uint32_t ack;
-        uint32_t floor;
+        // Combined boot-lifetime minimum. The legacy API has no owner
+        // token that could release another consumer's inherited vote.
+        uint32_t retainedFloor;
         bool known;
     };
     Vote votes[3] = {{0x30000, 0, 0, false}, {0x30060, 0, 0, false},
@@ -24,7 +26,7 @@ struct ThorModemArc {
     bool legacy(uint32_t address, uint32_t value, Write write) {
         Vote *v = find(address);
         if (!v) return write(address, value);
-        const uint32_t effective = value < v->floor ? v->floor : value;
+        const uint32_t effective = value < v->retainedFloor ? v->retainedFloor : value;
         const bool ok = write(address, effective);
         v->known = ok;
         if (ok) v->ack = effective;
@@ -64,10 +66,10 @@ struct ThorModemArc {
         }
         for (unsigned i = 0; i < 3; ++i) {
             Vote &v = votes[i];
-            v.floor = r.level[i];
+            v.retainedFloor = r.level[i];
             if (!(r.inherited & (1u << i))) {
                 r.sent |= 1u << i;
-                if (!legacy(v.address, v.floor, write)) {
+                if (!legacy(v.address, v.retainedFloor, write)) {
                     // An ambiguous late completion is possible; keep this
                     // startup floor as well as earlier acknowledged votes.
                     r.state = "vote-failed";

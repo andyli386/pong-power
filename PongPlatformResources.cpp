@@ -489,13 +489,15 @@ static bool thorModemAcquireRails()
         return false;
     }
     IOLockLock(powerLock);
-    auto result = modemArc.acquire(modemArcInputs, [](uint32_t address, uint32_t level) {
+    const auto demand = modemArcInputs;
+    auto result = modemArc.acquire(demand, [](uint32_t address, uint32_t level) {
         return mapped() && rawVote(address, level);
     });
     IOLockUnlock(powerLock);
     IOLog("THOR MODEM ARC V187: state=%s prior_ack=%#x write_attempt=%#x satisfied=%#x "
-          "cx=%u mss=%u xo=%u\n", result.state, result.inherited, result.sent,
-          result.acknowledged, result.level[0], result.level[1], result.level[2]);
+          "cx=%u mss=%u xo=%u modem_min=%d/%d/%d\n", result.state, result.inherited, result.sent,
+          result.acknowledged, result.level[0], result.level[1], result.level[2],
+          demand.cx.corner, demand.mss.corner, demand.xo.corner);
     return result.acknowledged == 7;
 }
 
