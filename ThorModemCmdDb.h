@@ -8,7 +8,7 @@
  * modem lookup independent of the GPU-only requirements and HFI tables. */
 struct ThorModemRail {
     uint32_t address;
-    int corner;
+    int corner, highest;
 };
 struct ThorModemCmdDb {
     uint32_t version;
@@ -33,9 +33,9 @@ static uint32_t thorCmdLe32(const uint8_t *p)
     return uint32_t(thorCmdLe16(p)) | (uint32_t(thorCmdLe16(p + 2)) << 16);
 }
 
-static int thorCmdCorner(const uint8_t *p, size_t bytes)
+static int thorCmdCorner(const uint8_t *p, size_t bytes, uint16_t nominal, int &highest)
 {
-    constexpr uint16_t nominal = 0x180;  // Thor's validated CX/MSS DT request
+    highest = -1;
     if (!bytes || (bytes & 1) || bytes > 512 || thorCmdLe16(p)) {
         return -1;
     }
@@ -52,6 +52,7 @@ static int thorCmdCorner(const uint8_t *p, size_t bytes)
             return -1;
         }
         previous = level;
+        highest = static_cast<int>(index);
         if (corner < 0 && level >= nominal) {
             corner = static_cast<int>(index);
         }
@@ -125,11 +126,14 @@ static ThorModemCmdStatus thorModemCmdDbRead(const uint8_t *db, size_t bytes, Th
                         return kThorCmdInvalid;
                     }
                 }
-                const int corner = rail < 2 ? thorCmdCorner(db + start, size) : -1;
+                int highest = -1;
+                // Cape's proxy domains request level 384. XO on is level
+                // 128 (the stock RPMh clock encodes RPMH_ARC_STATE_ON as 3).
+                const int corner = thorCmdCorner(db + start, size, rail == 2 ? 128 : 384, highest);
                 if (rail < 2 && corner < 0) {
                     return kThorCmdCornerMissing;
                 }
-                rails[rail] = {address, corner};
+                rails[rail] = {address, corner, highest};
                 seen |= 1U << rail;
             }
         }

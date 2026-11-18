@@ -10,15 +10,20 @@
 #include "QcomScm.h"
 #include "QcomSmem.h"
 #include "ThorModemIcc.h"
+#include "ThorModemArc.h"
 #include "ThorModemDdrStats.h"
 #include "ThorModemAoss.h"
 #include "ThorModemAossChannel.h"
+
+extern "C" void pong_thor_pas4_resources_ready(void);
 
 namespace {
 static void thorModemDdrSample();
 static void thorModemRequestLoadState(ThorAossPrerequisite);
 IOLock *aossLock;
 IOLock *smemLock, *powerLock, *smmuLeaseLock, *scmCallLock;
+ThorModemArc modemArc{};
+ThorModemCmdDb modemArcInputs{};
 IOMemoryMap *rscMap;
 volatile uint8_t *rsc;
 
@@ -264,6 +269,14 @@ void thorModemPowerPreflight()
                 __asm__ volatile("dmb oshld" ::: "memory");
                 ThorModemCmdDb records{};
                 const auto status = thorModemCmdDbRead(snapshot, kThorCmdDbBytes, records);
+                if (status == kThorCmdOk) {
+                    pong_rpmh_init();
+                    if (powerLock) {
+                        IOLockLock(powerLock);
+                        modemArcInputs = records;
+                        IOLockUnlock(powerLock);
+                    }
+                }
                 ThorModemBcmPaths paths{};
                 const auto bcmStatus = thorModemReadBcmPaths(snapshot, kThorCmdDbBytes, paths);
                 IOFreeData(snapshot, kThorCmdDbBytes);
@@ -466,6 +479,26 @@ static void thorModemDdrSample()
               after.rows[i + 4], after.rows[i + 5]);
 }
 
+// Acquire a boot-lifetime minimum only for the three Cape ARC resources.
+// The crypto/rproc BCM path has different packing/aggregation and ownership.
+static bool thorModemAcquireRails()
+{
+    pong_rpmh_init();
+    if (!powerLock) {
+        IOLog("THOR MODEM ARC V187: state=owner-unavailable\n");
+        return false;
+    }
+    IOLockLock(powerLock);
+    auto result = modemArc.acquire(modemArcInputs, [](uint32_t address, uint32_t level) {
+        return mapped() && rawVote(address, level);
+    });
+    IOLockUnlock(powerLock);
+    IOLog("THOR MODEM ARC V187: state=%s prior_ack=%#x write_attempt=%#x satisfied=%#x "
+          "cx=%u mss=%u xo=%u\n", result.state, result.inherited, result.sent,
+          result.acknowledged, result.level[0], result.level[1], result.level[2]);
+    return result.acknowledged == 7;
+}
+
 // A signed metadata readback and a usable AP/MSS control link precede this
 // boot's one modem load vote. AOP clearing the mailbox is a transport ACK;
 // the PAS owner will still need rails, segment loading, authentication and READY.
@@ -497,6 +530,7 @@ static void thorModemRequestLoadState(ThorAossPrerequisite event)
     IOLog("THOR MODEM LOAD V186: request=on bytes=%u published=%u ack=%u result=%s attempt=1 elapsed_us=%llu\n",
           unsigned(sizeof(kThorModemOnPacket)), unsigned(published), unsigned(!result),
           result ? result : "aop-consumed", (unsigned long long)(elapsedNs / 1000));
+    if (!result && thorModemAcquireRails()) pong_thor_pas4_resources_ready();
 }
 
 /* Revalidate the AP/MSS partition under hardware mutex 3. Ring the stock
@@ -826,7 +860,9 @@ extern "C" bool pong_rpmh_vote(uint32_t address, uint32_t value) {
     pong_rpmh_init();
     if (!powerLock) return false;
     IOLockLock(powerLock);
-    bool ok = mapped() && rawVote(address, value);
+    bool ok = modemArc.legacy(address, value, [](uint32_t addr, uint32_t level) {
+        return mapped() && rawVote(addr, level);
+    });
     IOLockUnlock(powerLock);
     return ok;
 }
