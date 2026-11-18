@@ -65,3 +65,5 @@ PongPower 在 AP 发布 SMP2P 428 后分别读取 AP 的 STOP 和基带的 READY
 Thor 的 `rproc_ddr` 路径由 HLOS 的 ACV 和 MC0 提供，`crypto_ddr` 还经过 CE0、SN3、SN0 与 SH0。驱动从运行时 CMD DB 解析每项的地址、unit、width 和 VCD。PongPower 按原厂 PAS 请求的平均 0、峰值 UINT_MAX，用板上 BCM 参数生成 HLOS 的两组带宽命令。按 VCD 分组，每组末尾设置提交位。APSS 继承的各资源基线尚未交接，因此这些调制解调器需求只用于核对命令。板级路径参照 [MiCode waipio.c](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/mayfly-s-oss/drivers/interconnect/qcom/waipio.c)。
 
 PAS4 元数据阶段，PongPower 通过已建立的 AOSS 通道请求 AOP 更新原厂 DDR 投票表。收到清空邮箱的回执后，校验共享表布局并两次读取其 18 个 DRV 统计项。它们反映各 DRV 的 DDR 状态，软件仍须另外取得每项 HLOS BCM 当前投票，才能可靠地申请共享资源并在释放时保留外部持有者。
+
+Thor 的签名元数据和 AP/MSS 通道预检均完成后，若本机 428 的 STOP 为 0 且远端 435 尚未发布，驱动通过同一 AOSS 邮箱发一次原厂 Cape 的 64 字节 modem `load_state=on` 请求。日志区分发布、AOP 清空邮箱和超时。未消费的请求仍由 AOP 持有；收到回执后保留本次启动的加载请求，后续由基带启动流程接管。本阶段并不执行 PAS4 认证。握手、DDR 和 modem 请求共用同一事务锁。若其他构建启用了独立 ADSP 邮箱所有者，Thor 发送路径自动退出。
