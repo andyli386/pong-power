@@ -13,7 +13,7 @@
 #include "ThorModemAossChannel.h"
 
 namespace {
-IOLock *powerLock, *smmuLeaseLock, *scmCallLock;
+IOLock *smemLock, *powerLock, *smmuLeaseLock, *scmCallLock;
 IOMemoryMap *rscMap;
 volatile uint8_t *rsc;
 
@@ -285,6 +285,59 @@ void thorModemAossPreflight()
         status.state, status.version, status.box, status.boxBytes, status.aopUp, status.appsUp);
 }
 
+IOMemoryMap *thorMapModemRange(uint64_t address, uint32_t bytes)
+{
+    auto memory = IODeviceMemory::withRange(address, bytes);
+    if (!memory) {
+        return nullptr;
+    }
+    auto mapping = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
+    memory->release();
+    if (mapping && (!mapping->getVirtualAddress() || mapping->getLength() != bytes)) {
+        mapping->release();
+        return nullptr;
+    }
+    return mapping;
+}
+
+/* Revalidate the AP/MSS partition under hardware mutex 3. Ring the stock
+ * (MSS, SMP2P) send doorbell only for a newly published and verified item. */
+void thorPublishMssStop()
+{
+    auto *smemMap = thorMapModemRange(0x80900000, 0x200000);
+    auto *lockMap = smemMap ? thorMapModemRange(0x1f43000, 0x1000) : nullptr;
+    auto *ipccMap = lockMap ? thorMapModemRange(0x0ed18000, 0x1000) : nullptr;
+    const char *state = "map-failed";
+    int status = kIOReturnNotReady;
+    uint32_t stop = UINT32_MAX;
+    if (ipccMap) {
+        QcomSmem smem{reinterpret_cast<volatile uint8_t *>(smemMap->getVirtualAddress()), 0x200000};
+        auto *mutex = reinterpret_cast<volatile uint32_t *>(lockMap->getVirtualAddress());
+        state = "mutex-unavailable";
+        if (pong_smem_lock(mutex)) {
+            status = qcom_smem_mss_publish_stop(&smem);
+            state = status == QcomSmemExists ? "existing" : "allocation-refused";
+            if (status == QcomSmemOk) {
+                status = qcom_smem_mss_host_stop(&smem, &stop);
+                state = "readback-failed";
+                if (status == QcomSmemOk && stop == 0) {
+                    auto *send = reinterpret_cast<volatile uint32_t *>(ipccMap->getVirtualAddress() + QCOM_IPCC_SEND);
+                    __asm__ volatile("dsb oshst" ::: "memory");
+                    *send = qcom_ipcc_id(2, QCOM_IPCC_SIGNAL_SMP2P);
+                    __asm__ volatile("dsb oshst" ::: "memory");
+                    state = "published-and-notified";
+                }
+            }
+            pong_smem_unlock(mutex);
+        }
+    }
+    if (ipccMap) ipccMap->release();
+    if (lockMap) lockMap->release();
+    if (smemMap) smemMap->release();
+    IOLog("THOR SMP2P V183: item=428 state=%s status=%d stop_bit=%d\n",
+          state, status, status == QcomSmemOk && stop != UINT32_MAX ? (int)stop : -1);
+}
+
 /* Thor's stock FDT routes AOSS messages to IPCC (0,0). Poll the shared
  * descriptor for ACKs, so this owner does not mask or clear receiver IRQs. */
 void thorModemAossOpenChannel()
@@ -298,21 +351,8 @@ void thorModemAossOpenChannel()
     constexpr uint64_t aossAddress = 0x0c300000;
     constexpr uint64_t ipccAddress = 0x0ed18000;
     constexpr uint32_t ipccBytes = 0x1000;
-    const auto map = [](uint64_t address, uint32_t bytes) -> IOMemoryMap * {
-        auto memory = IODeviceMemory::withRange(address, bytes);
-        if (!memory) {
-            return nullptr;
-        }
-        auto mapping = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
-        memory->release();
-        if (mapping && (!mapping->getVirtualAddress() || mapping->getLength() != bytes)) {
-            mapping->release();
-            return nullptr;
-        }
-        return mapping;
-    };
-    auto aossMap = map(aossAddress, kThorAossRamBytes);
-    auto ipccMap = aossMap ? map(ipccAddress, ipccBytes) : nullptr;
+    auto aossMap = thorMapModemRange(aossAddress, kThorAossRamBytes);
+    auto ipccMap = aossMap ? thorMapModemRange(ipccAddress, ipccBytes) : nullptr;
     ThorAossChannelResult result{"map-failed", 0, 0};
     uint64_t ackMs = 0;
     if (aossMap && ipccMap) {
@@ -370,7 +410,13 @@ void thorModemAossOpenChannel()
                   (unsigned long long)ackMs, (unsigned long long)now(),
                   mss_smp2p_state(hostStatus), hostStatus, hostStatus == QcomSmemOk ? (int)stop : -1,
                   mss_smp2p_state(status), status, status == QcomSmemOk ? (int)ready : -1);
+            if (hostStatus == QcomSmemMissing && status == QcomSmemMissing)
+                thorPublishMssStop();
         }
+    } else if (!strcmp(result.state, "existing-open")) {
+        // Both endpoints already completed this handshake. The locked check
+        // preserves inherited items and only publishes into an empty link.
+        thorPublishMssStop();
     }
 }
 
@@ -526,6 +572,36 @@ extern "C" void pong_thor_rmtfs_preflight(void)
         thorModemAossPreflight();
         thorModemAossOpenChannel();
     }
+}
+
+/* Qualcomm hardware uses the same APPS token for all AP threads. */
+extern "C" bool pong_smem_lock(volatile uint32_t *mutex)
+{
+    initLock(&smemLock);
+    IOLock *local = __atomic_load_n(&smemLock, __ATOMIC_ACQUIRE);
+    if (!local || !mutex) return false;
+    IOLockLock(local);
+    for (unsigned i = 0; i < 1000; ++i) {
+        if (*mutex == 0) {
+            *mutex = 1;
+            __asm__ volatile("dsb sy" ::: "memory");
+            if (*mutex == 1) {
+                __asm__ volatile("dmb osh" ::: "memory");
+                return true;
+            }
+        }
+        IODelay(10);
+    }
+    IOLockUnlock(local);
+    return false;
+}
+
+extern "C" void pong_smem_unlock(volatile uint32_t *mutex)
+{
+    __asm__ volatile("dsb osh" ::: "memory");
+    *mutex = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    IOLockUnlock(smemLock);
 }
 
 extern "C" void pong_rpmh_init(void) {

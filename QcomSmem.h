@@ -51,6 +51,10 @@ int qcom_smem_mss_ready(const QcomSmem *smem, uint32_t *ready);
 /* Snapshot Thor's APSS-owned item 428 and decode master-kernel bit 0. */
 int qcom_smem_mss_host_stop(const QcomSmem *smem, uint32_t *stop);
 
+/* Called under the AP-local and TCSR SMEM locks. Publishes a new AP-owned
+ * item only after the entire master-kernel entry is initialized. */
+int qcom_smem_mss_publish_stop(const QcomSmem *smem);
+
 uint32_t qcom_smem_read32(const QcomSmem *smem, uint32_t offset);
 void qcom_smem_write32(const QcomSmem *smem, uint32_t offset, uint32_t value);
 

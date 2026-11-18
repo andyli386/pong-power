@@ -261,6 +261,73 @@ int qcom_smem_mss_host_stop(const QcomSmem *smem, uint32_t *stop)
     return snapshot_mss_signal(smem, 428, 1u << 16, "master-kernel", 0, stop);
 }
 
+/* The remote discovers uncached entries through the free mark. Build the
+ * fixed v1 item in unused space, then publish the free mark exactly once.
+ * Feature bits remain zero until the modem SSR protocol has a consumer. */
+int qcom_smem_mss_publish_stop(const QcomSmem *smem)
+{
+    QcomSmemPartition part;
+    int rc = qcom_smem_partition(smem, QCOM_SMEM_HOST_APPS, 1, &part);
+    if (rc) return rc;
+    const uint32_t toc = smem->size - 0x1000;
+    const uint32_t count = rd(smem, toc + 8);
+    if (count > (0x1000 - TOC_HEADER) / TOC_ENTRY) return QcomSmemNoTable;
+    unsigned target_rows = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t row = toc + TOC_HEADER + i * TOC_ENTRY;
+        const uint32_t start = rd(smem, row), size = rd(smem, row + 4);
+        if (!size || !start) continue;
+        const uint32_t hosts = rd(smem, row + 12);
+        if ((hosts == 1 || hosts == (1u << 16)) && start != part.offset)
+            return QcomSmemBadPartition;
+        if (start == part.offset && size == part.size) {
+            ++target_rows;
+        } else if (start < (uint64_t)part.offset + part.size &&
+                   part.offset < (uint64_t)start + size) {
+            return QcomSmemBadPartition;
+        }
+    }
+    if (target_rows != 1) return QcomSmemBadPartition;
+
+    const uint32_t free = rd(smem, part.offset + 12), cached = rd(smem, part.offset + 16);
+    if ((free & 7) || free < PART_HEADER || free > cached || cached > part.size)
+        return QcomSmemCorrupt;
+    uint32_t offset, length;
+    rc = find_mss_uncached(smem, &part, free, 428, &offset, &length);
+    if (rc == QcomSmemMissing)
+        rc = find_mss_cached(smem, &part, cached, 428, &offset, &length);
+    if (rc != QcomSmemMissing) return rc == QcomSmemOk ? QcomSmemExists : rc;
+
+    // A remote endpoint appearing since preflight indicates a different link
+    // lifecycle. Preserve inherited state and leave its negotiation to the owner.
+    uint32_t ready;
+    rc = qcom_smem_mss_ready(smem, &ready);
+    if (rc != QcomSmemMissing) return rc == QcomSmemOk ? QcomSmemUnstable : rc;
+
+    const uint32_t padded = align_up(QCOM_SMP2P_ITEM_BYTES, 8);
+    if (ENTRY + padded > cached - free) return QcomSmemNoSpace;
+    const uint32_t entry = part.offset + free;
+    const uint32_t data = entry + ENTRY;
+    qcom_smem_write32(smem, entry, CANARY | (428u << 16));
+    qcom_smem_write32(smem, entry + 4, padded);
+    qcom_smem_write32(smem, entry + 8, padded - QCOM_SMP2P_ITEM_BYTES);
+    qcom_smem_write32(smem, entry + 12, 0);
+    for (uint32_t i = 0; i < padded; i += 4) qcom_smem_write32(smem, data + i, 0);
+    qcom_smem_write32(smem, data, QCOM_SMP2P_MAGIC);
+    qcom_smem_write32(smem, data + 8, 1u << 16);
+    qcom_smem_write32(smem, data + 12, (1u << 16) | QCOM_SMP2P_MAX_ENTRIES);
+    const char name[16] = "master-kernel";
+    for (unsigned i = 0; i < sizeof(name); i += 4) {
+        uint32_t word = 0;
+        for (unsigned j = 0; j < 4; ++j)
+            word |= (uint32_t)(uint8_t)name[i + j] << (8 * j);
+        qcom_smem_write32(smem, data + 20 + i, word);
+    }
+    qcom_smem_write32(smem, data + 4, QCOM_SMP2P_VERSION);
+    qcom_smem_write32(smem, part.offset + 12, free + ENTRY + padded);
+    return QcomSmemOk;
+}
+
 int qcom_smem_alloc(const QcomSmem *smem, const QcomSmemPartition *p, uint16_t item, uint32_t size)
 {
     uint32_t at;
