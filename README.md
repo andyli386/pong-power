@@ -56,3 +56,10 @@ SID1801 的 DMA 映射，尚未完成 graph。services46 合并官方 power.md
 ## 许可
 
 `LICENSE` 为 BSD-2-Clause-Patent。每个源文件的 SPDX 声明为准。
+
+
+## Thor 蜂窝启动资源
+
+PongPower 在 AP 发布 SMP2P 428 后分别读取 AP 的 STOP 和基带的 READY。NativeUfs 完成 PAS4 元数据回读后可调用 `pong_thor_mss_after_metadata` 再次取样。日志内的负状态保留所缺的分区、共享项或命名端点。
+
+Thor 的 `rproc_ddr` 路径由 HLOS 的 ACV 和 MC0 提供，`crypto_ddr` 还经过 CE0、SN3、SN0 与 SH0。驱动从运行时 CMD DB 解析每项的地址、unit、width 和 VCD。此阶段只读取资源描述，实际带宽请求及其聚合、释放仍待接入。板级路径参照 [MiCode waipio.c](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/mayfly-s-oss/drivers/interconnect/qcom/waipio.c)。

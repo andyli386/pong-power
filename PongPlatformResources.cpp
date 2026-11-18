@@ -127,6 +127,27 @@ static const char *thorReadMss(int &hostStatus, uint32_t &stop, int &status, uin
     return nullptr;
 }
 
+static void thorSampleMssPhase(const char *phase)
+{
+    const uint64_t sampleMs = now();
+    int hostStatus = 0, status = 0;
+    uint32_t stop = 0, ready = 0;
+    if (const char *failure = thorReadMss(hostStatus, stop, status, ready)) {
+        IOLog("THOR SMP2P V184: phase=%s sample_ms=%llu state=%s\n",
+              phase, (unsigned long long)sampleMs, failure);
+        return;
+    }
+    IOLog("THOR SMP2P V184: phase=%s sample_ms=%llu item428=%s status428=%d stop_bit=%d "
+          "item435=%s status435=%d ready_bit=%d\n", phase, (unsigned long long)sampleMs,
+          mss_smp2p_state(hostStatus), hostStatus, hostStatus == QcomSmemOk ? (int)stop : -1,
+          mss_smp2p_state(status), status, status == QcomSmemOk ? (int)ready : -1);
+}
+
+extern "C" void pong_thor_mss_after_metadata(void)
+{
+    thorSampleMssPhase("metadata-staged");
+}
+
 extern "C" void pong_thor_mss_probe(void)
 {
     uint32_t ready = 0, stop = 0;
@@ -236,12 +257,24 @@ void thorModemPowerPreflight()
                 __asm__ volatile("dmb oshld" ::: "memory");
                 ThorModemCmdDb records{};
                 const auto status = thorModemCmdDbRead(snapshot, kThorCmdDbBytes, records);
+                ThorModemBcmPaths paths{};
+                const auto bcmStatus = thorModemReadBcmPaths(snapshot, kThorCmdDbBytes, paths);
                 IOFreeData(snapshot, kThorCmdDbBytes);
                 map->release();
                 IOLog("THOR MODEM POWER V175: cmd-db-status=%u version=%u "
                     "cx=0x%x cx-level-index=%d mss=0x%x mss-level-index=%d xo=0x%x aop=unprobed\n",
                     status, records.version, records.cx.address, records.cx.corner,
                     records.mss.address, records.mss.corner, records.xo.address);
+                IOLog("THOR MODEM ICC V184: cmd-db-status=%u resolved=0x%x "
+                      "rproc_ddr=%u crypto_ddr=%u mode=lookup\n", bcmStatus, paths.present,
+                      (unsigned)((paths.present & kThorRprocDdrMask) == kThorRprocDdrMask),
+                      (unsigned)(paths.present == kThorCryptoDdrMask));
+                for (unsigned i = 0; i < sizeof(paths.resources) / sizeof(paths.resources[0]); ++i) {
+                    if (!(paths.present & (1u << i))) continue;
+                    const auto &bcm = paths.resources[i];
+                    IOLog("THOR MODEM ICC V184: bcm=%s addr=0x%x unit=%u width=%u vcd=%u\n",
+                          kThorModemBcmNames[i], bcm.address, bcm.unit, bcm.width, bcm.vcd);
+                }
                 return;
             }
         } else {
@@ -336,6 +369,9 @@ void thorPublishMssStop()
     if (smemMap) smemMap->release();
     IOLog("THOR SMP2P V183: item=428 state=%s status=%d stop_bit=%d\n",
           state, status, status == QcomSmemOk && stop != UINT32_MAX ? (int)stop : -1);
+    if (status == QcomSmemExists || (status == QcomSmemOk && stop == 0)) {
+        thorSampleMssPhase("after-publish");
+    }
 }
 
 /* Thor's stock FDT routes AOSS messages to IPCC (0,0). Poll the shared

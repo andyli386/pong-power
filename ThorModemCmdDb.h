@@ -59,35 +59,52 @@ static int thorCmdCorner(const uint8_t *p, size_t bytes)
     return corner;
 }
 
-static ThorModemCmdStatus thorModemCmdDbRead(const uint8_t *db, size_t bytes, ThorModemCmdDb &out)
+struct ThorCmdTable { size_t start, end, aux; unsigned slave; };
+struct ThorCmdDirectory {
+    ThorCmdTable tables[8];
+    unsigned count;
+};
+static constexpr size_t kThorCmdEntryBytes = 24;
+
+static bool thorCmdDirectory(const uint8_t *db, size_t bytes, ThorCmdDirectory &directory)
 {
-    constexpr size_t payload = 144, rowBytes = 16, entryBytes = 24;
-    const uint8_t names[][8] = {{'c','x','.','l','v','l'}, {'m','s','s','.','l','v','l'}, {'x','o','.','l','v','l'}};
+    constexpr size_t payload = 144, rowBytes = 16;
     if (!db || bytes != kThorCmdDbBytes || !thorCmdLe32(db) || thorCmdLe32(db + 4) != 0x0c0330db) {
-        return kThorCmdInvalid;
+        return false;
     }
-    struct Table { size_t start, end, aux; unsigned slave; } tables[8]{};
-    unsigned count = 0;
-    for (; count < sizeof(tables) / sizeof(tables[0]); ++count) {
-        const uint8_t *row = db + 8 + rowBytes * count;
+    directory.count = 0;
+    for (auto &table : directory.tables) {
+        const uint8_t *row = db + 8 + rowBytes * directory.count;
         const unsigned slave = thorCmdLe16(row);
         if (!slave) {
             break;
         }
         const size_t start = payload + thorCmdLe16(row + 2);
-        const size_t size = entryBytes * thorCmdLe16(row + 6);
+        const size_t size = kThorCmdEntryBytes * thorCmdLe16(row + 6);
         const size_t aux = payload + thorCmdLe16(row + 4);
         if (start > bytes || size > bytes - start || aux > bytes) {
-            return kThorCmdInvalid;
+            return false;
         }
-        tables[count] = {start, start + size, aux, slave};
+        table = {start, start + size, aux, slave};
+        ++directory.count;
     }
+    return true;
+}
 
+static ThorModemCmdStatus thorModemCmdDbRead(const uint8_t *db, size_t bytes, ThorModemCmdDb &out)
+{
+    const uint8_t names[][8] = {{'c','x','.','l','v','l'}, {'m','s','s','.','l','v','l'}, {'x','o','.','l','v','l'}};
+    ThorCmdDirectory directory{};
+    if (!thorCmdDirectory(db, bytes, directory)) {
+        return kThorCmdInvalid;
+    }
+    const auto &tables = directory.tables;
+    const unsigned count = directory.count;
     ThorModemRail rails[3]{};
     unsigned seen = 0;
     for (unsigned index = 0; index < count; ++index) {
         const auto &table = tables[index];
-        for (size_t offset = table.start; offset < table.end; offset += entryBytes) {
+        for (size_t offset = table.start; offset < table.end; offset += kThorCmdEntryBytes) {
             const uint8_t *entry = db + offset;
             for (unsigned rail = 0; rail < sizeof(rails) / sizeof(rails[0]); ++rail) {
                 if (memcmp(entry, names[rail], sizeof(names[rail]))) {
@@ -126,4 +143,61 @@ static ThorModemCmdStatus thorModemCmdDbRead(const uint8_t *db, size_t bytes, Th
     }
     out = {thorCmdLe32(db), rails[0], rails[1], rails[2]};
     return kThorCmdOk;
+}
+
+// HLOS voter paths in the Thor live FDT and Qualcomm waipio.c. Both paths end
+// at EBI. The four bridge/source BCMs are unique to crypto_ddr.
+static constexpr char kThorModemBcmNames[][8] = {"ACV", "MC0", "CE0", "SN3", "SN0", "SH0"};
+static constexpr unsigned kThorRprocDdrMask = 0x03, kThorCryptoDdrMask = 0x3f;
+struct ThorModemBcm {
+    uint32_t address, unit;
+    uint16_t width;
+    uint8_t vcd;
+};
+struct ThorModemBcmPaths {
+    ThorModemBcm resources[6];
+    unsigned present;
+};
+
+static ThorModemCmdStatus thorModemReadBcmPaths(const uint8_t *db, size_t bytes, ThorModemBcmPaths &out)
+{
+    ThorCmdDirectory directory{};
+    out = {};
+    if (!thorCmdDirectory(db, bytes, directory) || thorCmdLe32(db) != 1) {
+        return kThorCmdInvalid;
+    }
+    ThorModemBcmPaths found{};
+    for (unsigned t = 0; t < directory.count; ++t) {
+        const auto &table = directory.tables[t];
+        for (size_t pos = table.start; pos < table.end; pos += kThorCmdEntryBytes) {
+            const auto *entry = db + pos;
+            for (unsigned i = 0; i < sizeof(found.resources) / sizeof(found.resources[0]); ++i) {
+                if (memcmp(entry, kThorModemBcmNames[i], sizeof(kThorModemBcmNames[i]))) continue;
+                const unsigned bit = 1u << i;
+                if (found.present & bit) return kThorCmdDuplicate;
+                const uint32_t address = thorCmdLe32(entry + 16);
+                const size_t length = thorCmdLe16(entry + 20);
+                const size_t start = table.aux + thorCmdLe16(entry + 22);
+                // cmd-db BCM slave id 5, auxiliary layout from struct bcm_db.
+                if (table.slave != 5 || ((address >> 16) & 7) != 5 ||
+                    length < 8 || start > bytes || length > bytes - start) return kThorCmdInvalid;
+                for (unsigned k = 0; k < directory.count; ++k) {
+                    const auto &header = directory.tables[k];
+                    if (start < header.end && header.start < start + length) return kThorCmdInvalid;
+                }
+                for (const auto &other : found.resources) {
+                    if (other.address == address) return kThorCmdDuplicate;
+                }
+                const auto *aux = db + start;
+                const uint32_t unit = thorCmdLe32(aux);
+                const uint16_t width = thorCmdLe16(aux + 4);
+                // Match qcom_icc_bcm_init on stock, including zero divisors.
+                found.resources[i] = {address, unit ? unit : 1u,
+                                      static_cast<uint16_t>(width ? width : 1u), aux[6]};
+                found.present |= bit;
+            }
+        }
+    }
+    out = found;
+    return found.present == kThorCryptoDdrMask ? kThorCmdOk : kThorCmdMissing;
 }
