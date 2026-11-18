@@ -53,6 +53,12 @@ SID1801 的 DMA 映射，尚未完成 graph。services46 合并官方 power.md
 等待真实 MEM_MAP_DONE/handle，不能把普通 ACK 当成映射完成。HAL 继续
 在 staged 目录，未据此宣称系统播放已接通。
 
+## Thor 的 PAS4 会话
+
+Thor 收到本次 AOP modem 加载回执和 CX、MSS、XO 的资源回执后，在独立线程检查原厂 MPSS 保留区、签名元数据与当前 STOP/READY。驱动注册 SCM 的上升沿 SPI 930（GIC INTID 962），通过标准 PAS 接口提交 INIT_IMAGE 和 MEM_SETUP。两个调用均由安全固件接受后才会将 stock 镜像的校验段和 BSS 写入保留区。日志保留原始 SMC 与服务返回值，并报告写入和清零的字节数。
+
+WAITQ 中断仅调度读取工作；共享 SCM 锁在等中断和 EBUSY 退避前释放。迟到的唤醒可继续原来的令牌。本次冷启动由一个工作线程持有签名元数据和保留区，加载失败也保留该会话。后续执行 AUTH_AND_RESET 仍需补齐运行时资源与主机 RMTFS 服务。
+
 ## 许可
 
 `LICENSE` 为 BSD-2-Clause-Patent。每个源文件的 SPDX 声明为准。
