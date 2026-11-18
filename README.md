@@ -57,7 +57,7 @@ SID1801 的 DMA 映射，尚未完成 graph。services46 合并官方 power.md
 
 Thor 收到本次 AOP modem 加载回执和 CX、MSS、XO 的资源回执后，在独立线程检查原厂 MPSS 保留区、签名元数据与当前 STOP/READY。驱动注册 SCM 的上升沿 SPI 930（GIC INTID 962），通过标准 PAS 接口提交 INIT_IMAGE 和 MEM_SETUP。两个调用均由安全固件接受后才会将 stock 镜像的校验段和 BSS 写入保留区。日志保留原始 SMC 与服务返回值，并报告写入和清零的字节数。
 
-WAITQ 中断仅调度读取工作；共享 SCM 锁在等中断和 EBUSY 退避前释放。迟到的唤醒可继续原来的令牌。本次冷启动由一个工作线程持有签名元数据和保留区，加载失败也保留该会话。后续执行 AUTH_AND_RESET 仍需补齐运行时资源与主机 RMTFS 服务。
+WAITQ 中断仅调度读取工作；共享 SCM 锁在等中断和 EBUSY 退避前释放。迟到的唤醒可继续原来的令牌。本次冷启动由一个工作线程持有签名元数据和保留区，加载失败也保留该会话。原厂在 AUTH_AND_RESET 前向 rproc_ddr 的 ACV、MC0 申请本机带宽票。当前 Thor 尚未接管这两项 APSS 投票，所以在段写入后停下。原厂发出复位后等待 READY；基带运行时通过 GLINK/QRTR 使用主机的 RMTFS 服务。
 
 ## 许可
 
