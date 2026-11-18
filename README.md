@@ -62,4 +62,6 @@ SID1801 的 DMA 映射，尚未完成 graph。services46 合并官方 power.md
 
 PongPower 在 AP 发布 SMP2P 428 后分别读取 AP 的 STOP 和基带的 READY。NativeUfs 完成 PAS4 元数据回读后可调用 `pong_thor_mss_after_metadata` 再次取样。日志内的负状态保留所缺的分区、共享项或命名端点。
 
-Thor 的 `rproc_ddr` 路径由 HLOS 的 ACV 和 MC0 提供，`crypto_ddr` 还经过 CE0、SN3、SN0 与 SH0。驱动从运行时 CMD DB 解析每项的地址、unit、width 和 VCD。此阶段只读取资源描述，实际带宽请求及其聚合、释放仍待接入。板级路径参照 [MiCode waipio.c](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/mayfly-s-oss/drivers/interconnect/qcom/waipio.c)。
+Thor 的 `rproc_ddr` 路径由 HLOS 的 ACV 和 MC0 提供，`crypto_ddr` 还经过 CE0、SN3、SN0 与 SH0。驱动从运行时 CMD DB 解析每项的地址、unit、width 和 VCD。PongPower 按原厂 PAS 请求的平均 0、峰值 UINT_MAX，用板上 BCM 参数生成 HLOS 的两组带宽命令。按 VCD 分组，每组末尾设置提交位。APSS 继承的各资源基线尚未交接，因此这些调制解调器需求只用于核对命令。板级路径参照 [MiCode waipio.c](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/mayfly-s-oss/drivers/interconnect/qcom/waipio.c)。
+
+PAS4 元数据阶段，PongPower 通过已建立的 AOSS 通道请求 AOP 更新原厂 DDR 投票表。收到清空邮箱的回执后，校验共享表布局并两次读取其 18 个 DRV 统计项。它们反映各 DRV 的 DDR 状态，软件仍须另外取得每项 HLOS BCM 当前投票，才能可靠地申请共享资源并在释放时保留外部持有者。
