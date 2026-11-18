@@ -887,3 +887,5 @@ extern "C" bool pong_scm_call_lock(void) {
 extern "C" void pong_scm_call_unlock(void) {
     if(scmCallLock)IOLockUnlock(scmCallLock);
 }
+
+#include "ThorPas4Kernel.inc"
