@@ -6,6 +6,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+bool pong_smem_lock(volatile uint32_t *mutex);
+void pong_smem_unlock(volatile uint32_t *mutex);
+bool pong_thor_gpu_gcc_vote(volatile uint32_t *reg);
 void pong_rpmh_init(void);
 bool pong_scm_call_lock(void);
 void pong_scm_call_unlock(void);

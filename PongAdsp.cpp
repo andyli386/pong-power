@@ -147,20 +147,11 @@ void kickGlink(void *) {ring(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)
 void kickSmp2p() {ring(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P);}
 
 // ---- SMEM helpers (allocation under the TCSR hardware mutex) ----
-bool lockSmem() {
-    // The mutex is held only for the few writes of one allocation by whichever processor has it; it is tried a bounded number of times.
-    for (unsigned i = 0; i < 1000; ++i) {
-        wr(gMutex, 0, 1);
-        if (rd(gMutex, 0) == 1) return true;
-        IODelay(10);
-    }
-    return false;
-}
-void unlockSmem() {wr(gMutex, 0, 0);}
 int allocItem(uint16_t item, uint32_t size) {
-    if (!lockSmem()) return -16;
+    auto *mutex = reinterpret_cast<volatile uint32_t *>(gMutex.va);
+    if (!pong_smem_lock(mutex)) return -16;
     const int rc = qcom_smem_alloc(&gSmem, &gPart, item, size);
-    unlockSmem();
+    pong_smem_unlock(mutex);
     return rc == QcomSmemExists ? 0 : rc;
 }
 volatile uint8_t *item(uint16_t id, uint32_t *size) {

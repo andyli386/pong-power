@@ -4,7 +4,7 @@ Pong 的电源、ADSP 与音频：PAS1 加载签名 ADSP 固件，GENI I2C 驱�
 
 ## 适配硬件
 
-- SM8475 APSS：SMEM `80900000/200000`、TCSR mutex3 `1f43000`、IPCC `ed18000` / INTID261、AOSS `c300000`；APSS DRV2 用 active TCS4（GPU 独占 TCS3）
+- SM8475 APSS：SMEM `80900000/200000`、TCSR mutex3 `1f43000`、IPCC `ed18000` / INTID261、AOSS `c300000`；Thor APSS DRV2 的 active TCS 为 0–2，sleep 为 3–4，wake 为 5–6
 - LPASS ADSP：PAS1、40 MiB 预留内存、SMP2P 与 GLINK
 - 音频：GENI I2C `a94000`（`qupv3_se13_i2c_active`，GPIO48/49），TFA9873 双功放地址 `0x34/0x35`，复位 GPIO1/89，WCD938x，tertiary MI2S SD1
 - 电池/充电器：按 NothingOSS `qti_battery_charger.c` 的单电池属性编号解码，不写充电限值
@@ -26,7 +26,7 @@ Pong 专属实现。协议与服务结构参照 UniXNU-sheng 的 Qualcomm 实现
 - `PongAdsp.cpp`：手机自身 signed ADSP 固件、PAS1、40 MiB 预留内存、SMP2P、GLINK、ready/fatal 通知和有界等待。
 - 实际 SMEM `80900000/200000`、TCSR mutex3 `1f43000`、IPCC `ed18000` / INTID261、AOSS `c300000`。不使用 Sheng 的 SM8550 IPCC、固件或 PAS36 DTB。
 - 通过 `gPhysBase/gPhysSize` 检查 DarwinBoot 实际 RAM 所有权；若覆盖 ADSP carveout，停止加载，不覆盖 XNU RAM。
-- 电源请求与 WLAN 共用 APSS active TCS4 的 IOLock；GPU 的 active TCS3 保持独立。只保留启动 minima，不在 handover 时降掉共享电源投票。
+- Thor 的 GPU 父电源和调制解调器共用 powerLock。每次只选取现场确认空闲的 active TCS，不确定完成的事务保留到重启。只保留启动 minima，不在 handover 时降掉共享电源投票。
 - `PongBattery.cpp` / `ShengBattmgr.c`：沿用 UniXNU 协议 API，以 NothingOSS `qti_battery_charger.c` 的单电池属性编号解码；不访问 Xiaomi BOARD_GET 扩展、不写充电限值。
 - `PongAudio.cpp`：`adsp_apps`、APM speaker/playback graph、TFA9873 配置、独立 SID1801 DMA 和输出环；只有真实初始化完成才发布 `PongAudio`。尚无真机播放成功记录。
 
@@ -56,3 +56,32 @@ SID1801 的 DMA 映射，尚未完成 graph。services46 合并官方 power.md
 ## 许可
 
 `LICENSE` 为 BSD-2-Clause-Patent。每个源文件的 SPDX 声明为准。
+
+
+## Thor 蜂窝启动资源
+
+PongPower 在 AP 发布 SMP2P 428 后分别读取 AP 的 STOP 和基带的 READY。NativeUfs 完成 PAS4 元数据回读后可调用 `pong_thor_mss_after_metadata` 再次取样。日志内的负状态保留所缺的分区、共享项或命名端点。
+
+Thor 的 `rproc_ddr` 路径由 HLOS 的 ACV 和 MC0 提供，`crypto_ddr` 还经过 CE0、SN3、SN0 与 SH0。驱动从运行时 CMD DB 解析每项的地址、unit、width 和 VCD。此阶段只读取资源描述，实际带宽请求及其聚合、释放仍待接入。板级路径参照 [MiCode waipio.c](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/mayfly-s-oss/drivers/interconnect/qcom/waipio.c)。
+
+## Thor v188 candidate PAS4 wait bound
+
+`ThorPas4Kernel.inc` uses one absolute two-second deadline while waiting for a matching secure-firmware wake queue. If that deadline expires, it marks the queue failed and returns transaction error `-2004`. It does not issue RESUME, ACK, a fresh PAS_INIT_IMAGE, or AUTH_AND_RESET after this failure. Metadata, carveout ownership, and any later wake token remain retained for this boot. This prevents an unbounded second `THREAD_UNINT` sleep; it does not establish modem READY or prove the observed desktop freeze is fixed. Host tests and ARM64 compilation are recorded separately from device validation in the candidate release receipt.
+
+## Thor v189 staged ICC admission diagnostics
+
+`ThorModemIccAdmission.h` keeps a fixed-size, read-only inventory of the CMD DB resource descriptions, validated modem demand plans and DDR statistics. `PongPlatformResources.cpp` protects the inventory with `powerLock`, copies one snapshot before logging, and records `result=SKIP` through the existing `PongProbeRecord` API. The current board's `PongProbeRecord` shim is a no-op, so the structured console records and retained diagnostic state do not establish durable panic capture.
+
+The inventory explicitly reports the six required BCMs, active/wake/sleep requirements, inherited baseline coverage, owner coverage, inherited voter and snapshot epoch. CMD DB describes addresses, unit, width and VCD. DDR DRV statistics and reusable TCS command slots do not provide a per-BCM, per-APSS-voter baseline or owner handoff. No new TCS/MMIO read is added. Baseline coverage, owner coverage and epoch remain zero; the inherited voter remains unverified. `authAllowed` is always false, and the PAS gate requires it as well as the existing hold flag. No operation in this diagnostic layer enables ICC admission, writes RPMh or issues AUTH_AND_RESET.
+
+A real admission implementation still needs a documented baseline readback or explicit owner-handoff protocol covering all required resources and active/wake/sleep sets, with a consistent epoch and an inherited APSS voter identity. It must preserve every other owner's contribution and retain ownership through ambiguous completion. VCD batch/commit, acknowledgement and release lifetimes remain future work. A successful resource plan or stable diagnostic sample cannot substitute for that evidence. This source is staged separately from the immutable v188 image and release receipt; no device result is claimed.
+
+## Thor PAS4 SMP2P
+
+At the ICC admission gate, PongPower samples the stock MSS inbound item 435 and outbound APSS STOP item 428 through a read-only mapping. Its console record distinguishes missing entries from clear bits and reports FATAL, READY, HANDOVER, STOP_ACK and SHUTDOWN_ACK from the same inbound word. After an accepted signed PAS4 reset, the READY wait retains one mapping for up to five seconds, logs state changes, and treats a sampled FATAL as a failed boot even if READY is also set. These samples observe levels. The direct watchdog IRQ remains a separate signal.
+
+Immediately before signed PAS4 authentication, the driver checks the current AP STOP and remote item again. It proceeds only when AP STOP is readable and clear and the inbound MSS item is still absent. A peer which becomes visible while segments are loaded retains its ownership.
+
+### Thor v206 staged BCM sampling
+
+At the PAS auth gate the shared power driver samples enabled sleep and wake commands from APSS DRV2 TCS3–6. It validates the observed v2.7 geometry and the six CMD DB addresses, reads commands twice under the AP power lock, and reports unstable, unsupported and duplicate entries. An unobserved resource has unknown state. This samples queued messages only. The active vote and owner admission continue to use their own inputs.
