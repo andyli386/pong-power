@@ -214,6 +214,16 @@ static bool pasProbeRequested()
 #include "ThorMssVersionKernel.inc"
 #include "ThorMssServe.inc"
 
+// v264: with thor-modem-keep the audio processor starts while the modem's serve loop runs on; the function is defined
+// with its session below
+static void pasStartAdsp();
+static void pasAdspThread(void *, wait_result_t)
+{
+    thread_set_thread_name(current_thread(), "thor_adsp");
+    pasStartAdsp();
+    (void)thread_terminate(current_thread());
+}
+
 struct PasProbeOps {
     IOMemoryMap *smemMap, *mutexMap, *ipccMap;
     uint32_t stopOffset;
@@ -247,7 +257,17 @@ struct PasProbeOps {
         // v228: with thor-rmtfs-serve the AP answers the modem's QRTR HELLO with the
         // two services it waits for (locator, rmtfs) and keeps it up to finish its
         // initialization. Either way the caller continues to the unchanged stop path.
-        if (ready && pasGlinkFlag("thor-rmtfs-serve")) { ThorServe::run(smemMap,mutexMap,ipccMap); return true; }
+        // v264: with thor-modem-keep the serve loop does not end while the modem lives: the modem is asked to
+        // go online, and the audio processor starts on a thread of its own once its services are up.
+        if (ready && pasGlinkFlag("thor-rmtfs-serve")) {
+            ThorServe::gKeep = pasGlinkFlag("thor-modem-keep");   // /chosen thor-modem-keep = 1
+            if (ThorServe::gKeep) ThorServe::gSettled = [] {
+                thread_t t = THREAD_NULL;
+                if (kernel_thread_start(pasAdspThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
+                else IOLog("THOR SERVE V264: the audio processor's thread could not be made\n");
+            };
+            ThorServe::run(smemMap,mutexMap,ipccMap); return true;
+        }
         return ready && (!version.enabled || version.run(smemMap,ipccMap));
     }
     bool requestStop() { pasGlinkPhase(GlinkPhase::StopRequested); return changeStop(true); }

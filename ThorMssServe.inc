@@ -32,7 +32,7 @@ constexpr uint32_t kControl = 0xfffffffeu, kApps = 1, kModem = 0;
 // v237: the modem's SMEM host id is 1 (every other partition lookup in QcomSmem.c uses it);
 // kModem is its QRTR node id (0).  The APPS-to-modem partition was looked up with 0 and never found.
 constexpr uint32_t kSmemModemHost = 1;
-constexpr uint32_t kPdmPort = 0x4002, kRmtfsPort = 0x4001, kDmsPort = 0x4003, kUimPort = 0x4004;
+constexpr uint32_t kPdmPort = 0x4002, kRmtfsPort = 0x4001, kDmsPort = 0x4003, kUimPort = 0x4004, kNasPort = 0x4005;
 constexpr uint32_t kIntentBytes = 0x4400, kIntents = 4, kSector = 512, kFifoBytes = 0x4000;
 constexpr unsigned kMaxReply = 384, kMaxChunk = 128 * 1024, kMaxPart = 16 * 1024 * 1024;
 constexpr uint32_t kVmidHlos = 3, kVmidMssMsa = 15, kPermRw = 0x6;
@@ -52,6 +52,16 @@ IOMemoryMap *gBufMap, *gArgsMap;
 volatile uint8_t *gBuf, *gArgs;
 uint64_t gBufPhys, gBufBytes;
 bool gOn, gHello, gHelloQueued, gAnnounced, gAssigned, gRfsReady, gDmsAsked;
+// v264: thor-modem-keep. The modem is not stopped after the watch: the loop runs on, the modem is asked to go
+// online once (DMS Set Operating Mode: the first request of this file that changes the modem's state; with a
+// SIM it registers on the network as any phone does), and its mode, the SIM and the network are asked again.
+// Nothing else is sent. gSettled is called once the modem's services are up (the audio processor starts then).
+bool gKeep, gSettledCalled, gOnlineSeen;
+unsigned gNasAnswered, gOnlineAsked, gOnlineAt, gOnlineReads, gCardReads, gNasAsks, gByes, gDelServers, gHellos;
+uint32_t gNasPeer;
+uint64_t gNextCard, gNextNas, gNextMode;
+uint16_t gTxn;
+void (*gSettled)();
 uint32_t gDmsPeer, gUimPeer, gServiceMask, gDmsAnswered, gUimAnswered;
 struct Part { const char *path; uint8_t *shadow; uint64_t bytes, allocated; bool open; };
 Part gParts[4] = {{"/boot/modem_fs1", nullptr, 0, 0, false}, {"/boot/modem_fs2", nullptr, 0, 0, false},
@@ -459,12 +469,25 @@ static void qmiAnswer(uint32_t service, uint32_t srcNode, uint32_t srcPort, cons
     }
     if (service == kDmsService) {
         ++gDmsAnswered;
+        // v264: only the answer to Get Operating Mode (0x2d carries the mode in TLV 1) says that the modem is online
+        if (msg == 0x2d && result == 0 && mode == 0) gOnlineSeen = true;
+        if (msg == 0x2e)   // v264: the answer to Set Operating Mode
+            IOLog("THOR SERVE V264: dms set operating mode answered txn=%u result=%u error=%u\n", txn, result, error);
         IOLog("THOR SERVE V228: dms operating_mode msg=%#x txn=%u result=%u error=%u mode=%u from=%u:%#x\n",
               msg, txn, result, error, mode, srcNode, srcPort);
-    } else {
+    } else if (service == kUimService) {
         ++gUimAnswered;
         IOLog("THOR SERVE V228: uim card_status msg=%#x txn=%u result=%u error=%u parsed=%u slots=%u present=%u absent=%u fault=%u from=%u:%#x\n",
               msg, txn, result, error, unsigned(cardsParsed), card.slots, card.present, card.absent, card.fault, srcNode, srcPort);
+    } else {
+        // v264: the network's answers as they came (at most 48 bytes of the parameters, to read offline)
+        ++gNasAnswered;
+        char hex[3 * 48 + 1];
+        unsigned shown = 0;
+        for (uint32_t at = 7; at < 7u + len && at < n && shown < 48; ++at, ++shown) snprintf(hex + 3 * shown, 4, "%02x ", q[at]);
+        hex[3 * shown] = 0;
+        IOLog("THOR SERVE V264: nas answer msg=%#x txn=%u result=%u error=%u parameters=%u shown=%u bytes=%s\n",
+              msg, txn, result, error, len, shown, hex);
     }
 }
 static void receive(void *, QcomGlinkChannel *, const uint8_t *d, uint32_t n)
@@ -480,6 +503,7 @@ static void receive(void *, QcomGlinkChannel *, const uint8_t *d, uint32_t n)
         if (h[7] == kRmtfsPort) { rfsHandle(h[2], h[3], d + 32, h[5]); return; }
         if (h[7] == kDmsPort) { qmiAnswer(kDmsService, h[2], h[3], d + 32, h[5]); return; }
         if (h[7] == kUimPort) { qmiAnswer(kUimService, h[2], h[3], d + 32, h[5]); return; }
+        if (h[7] == kNasPort) { qmiAnswer(kNasService, h[2], h[3], d + 32, h[5]); return; }   // v264
         if (gDataLogged++ < 12)
             IOLog("THOR SERVE V228: qrtr data to AP port %#x from %u:%#x size=%u\n", h[7], h[2], h[3], h[5]);
         return;
@@ -494,13 +518,35 @@ static void receive(void *, QcomGlinkChannel *, const uint8_t *d, uint32_t n)
         gServiceMask |= bit;
         if (service == kDmsService) gDmsPeer = port;
         if (service == kUimService) gUimPeer = port;
+        if (service == kNasService) gNasPeer = port;   // v264
         IOLog("THOR SERVE V228: modem server service=%u instance=%#x node=%u port=%#x\n", service, c[2], c[3], port);
         return;
     }
-    if (gCtlLogged++ < 40)
+    if (gCtlLogged++ < 40 || (gKeep && (type == 3 || type == 5)))
         IOLog("THOR SERVE V228: qrtr ctrl type=%u from %u:%#x cmd=%u a=%#x b=%#x c=%#x d=%#x\n",
               type, h[2], h[3], c[0], c[1], c[2], c[3], c[4]);
-    if (type == 2 && !gHelloQueued) sendHello();   // the services are announced once it is out
+    if (gKeep && (type == 3 || type == 5)) {
+        // v264: the modem's node says good-bye (BYE) or a service of it went (DEL_SERVER): a place learned from it is dropped
+        if (type == 3) {
+            ++gByes;
+            // the modem's node went away: it is asked to go online again once its DMS service is advertised again
+            gOnlineAsked = 0; gOnlineSeen = false;
+        } else {
+            ++gDelServers;
+        }
+        if (type == 5 && body >= 16) {
+            if (c[1] == kDmsService && c[4] == gDmsPeer) gDmsPeer = 0;
+            if (c[1] == kUimService && c[4] == gUimPeer) gUimPeer = 0;
+            if (c[1] == kNasService && c[4] == gNasPeer) gNasPeer = 0;
+        }
+        IOLog("THOR SERVE V264: modem %s type=%u service=%u node=%u port=%u dms=%#x uim=%#x nas=%#x\n",
+              type == 3 ? "bye" : "del-server", type, c[1], c[3], c[4], gDmsPeer, gUimPeer, gNasPeer);
+    }
+    // v264: while the modem is kept, a HELLO that comes again (the modem's node started again) is answered again,
+    // at most four times: two nodes must never answer each other without end
+    if (type == 2 && (!gHelloQueued || (gKeep && ++gHellos <= 4))) {
+        sendHello();
+    }
 }
 static int linkStart(IOMemoryMap *smemMap, IOMemoryMap *mutexMap, IOMemoryMap *ipccMap)
 {
@@ -566,18 +612,63 @@ static void pump()
     if (gHello && !gAnnounced) { gAnnounced = true; announce(); flush(); }
 }
 
+/* v264 (thor-modem-keep): after the watch. The modem is asked to go online once; then its mode, the SIM and the
+   network are asked again at growing intervals. Every request goes from its own port with a transaction of its own. */
+static void keep(uint64_t ms)
+{
+    static const uint8_t mode[7] = {0, 0, 0, 0x2d, 0, 0, 0};                        // DMS Get Operating Mode
+    // DMS Set Operating Mode (0x002E): the header's last two bytes are the length of what follows (4), then TLV 1
+    // (operating mode), one byte long: 0 is online.  The seven-byte header is the one of every request here.
+    static const uint8_t online[11] = {0, 0, 0, 0x2e, 0, 4, 0, 0x01, 0x01, 0x00, 0x00};
+    static const uint8_t card[7] = {0, 2, 0, 0x2f, 0, 0, 0};                         // UIM Get Card Status
+    static const uint8_t serving[7] = {0, 0, 0, 0x24, 0, 0, 0};                      // NAS Get Serving System
+    if (!gOnlineAsked) {
+        if (!gDmsPeer) return;              // asked for when the modem's DMS service is there (again, after a BYE)
+        gOnlineAsked = 1; gOnlineAt = ms; gNextMode = ms + 3000; gNextCard = ms + 15000; gNextNas = ms + 20000;
+        uint8_t p[11];
+        memcpy(p, online, sizeof p); put16(p + 1, ++gTxn);
+        (void)send(1, kModem, gDmsPeer, kDmsPort, p, sizeof p);
+        IOLog("THOR SERVE V264: dms set operating mode online sent txn=%u\n", unsigned(gTxn));
+    }
+    if (gDmsPeer && ms >= gNextMode) {
+        gNextMode = ms + (gOnlineSeen ? 60000 : 5000);
+        ++gOnlineReads;
+        uint8_t p[7];
+        memcpy(p, mode, sizeof p); put16(p + 1, ++gTxn);
+        (void)send(1, kModem, gDmsPeer, kDmsPort, p, sizeof p);
+    }
+    if (gUimPeer && ms >= gNextCard) {
+        gNextCard = ms + (gCardReads++ < 3 ? 30000 : 300000);
+        uint8_t p[7];
+        memcpy(p, card, sizeof p); put16(p + 1, ++gTxn);
+        (void)send(1, kModem, gUimPeer, kUimPort, p, sizeof p);
+    }
+    if (gNasPeer && ms >= gNextNas) {
+        gNextNas = ms + (gNasAsks++ < 12 ? 10000 : 60000);
+        uint8_t p[7];
+        memcpy(p, serving, sizeof p); put16(p + 1, ++gTxn);
+        (void)send(1, kModem, gNasPeer, kNasPort, p, sizeof p);
+    }
+}
+
 /* Called by the PAS worker between READY and the stop path. Returns 0 when the
-   transport ran; either way the caller continues to the unchanged stop path. */
+   transport ran; the caller continues to the unchanged stop path, unless /chosen
+   thor-modem-keep is set: then the loop only ends when the modem goes (its stop bit
+   changes, its entry disappears, it says FATAL, or the link is corrupt). */
 static int run(IOMemoryMap *smemMap, IOMemoryMap *mutexMap, IOMemoryMap *ipccMap)
 {
     int rc = linkStart(smemMap, mutexMap, ipccMap);
     if (rc) return rc;
+    if (gKeep) IOLog("THOR SERVE V264: thor-modem-keep=1: the modem will not be stopped after the watch\n");
     (void)rfsSetup();
     const QcomSmem smem{gSmem, 0x200000};
     const uint64_t began = mach_absolute_time();
     uint64_t nextReport = began;
     uint32_t lastWord = 0xffffffffu;
     unsigned settleAt = 0;
+    uint64_t liveFrom = kQueryMs + 6000;   // v264: when the kept modem is asked to go online
+    uint32_t lastRx = 0;
+    uint64_t lastRxMs = 0;
     const uint32_t wanted = (1u << kDmsService) | (1u << kNasService) | (1u << kWdsService) | (1u << kUimService);
     const char *reason = "watch-complete";
     for (;;) {
@@ -625,12 +716,20 @@ static int run(IOMemoryMap *smemMap, IOMemoryMap *mutexMap, IOMemoryMap *ipccMap
         // Leave early once the four services that mark a finished init have been
         // advertised and both read-only queries are answered.
         if ((gServiceMask & wanted) == wanted && gDmsPeer && gUimPeer && gDmsAnswered && gUimAnswered) {
-            if (!settleAt) settleAt = unsigned(ms);
-            else if (ms - settleAt >= 3000) break;
+            if (!settleAt) { settleAt = unsigned(ms); liveFrom = ms + 3000; }
+            else if (ms - settleAt >= 3000 && !gKeep) break;
         }
-        if (ms >= kWatchMs) break;
+        if (!gKeep && ms >= kWatchMs) break;
+        if (gKeep && ms >= liveFrom) {
+            if (!gSettledCalled) {
+                gSettledCalled = true;
+                IOLog("THOR SERVE V264: the modem stays up (thor-modem-keep=1)\n");
+                if (gSettled) gSettled();
+            }
+            keep(ms);
+        }
         if (ms >= nextReport) {
-            nextReport += 10000;
+            nextReport += gKeep && ms >= liveFrom + 60000 ? 60000 : 10000;   // v264: a report a minute once the modem is kept
             IOLog("THOR SERVE V228: t=%llums glink version=%u rx=%u tx=%u data=%u unknown_opens=%u '%s' ipcrtr_up=%u ctrl=%u servers=%#x "
                   "pdm=%u rmtfs req=%u rd=%u/%llu wr=%u/%llu refused=%u pending=%u\n",
                   (unsigned long long)ms, unsigned(gGlink.version_agreed), gGlink.rx_messages, gGlink.tx_messages,
@@ -638,15 +737,21 @@ static int run(IOMemoryMap *smemMap, IOMemoryMap *mutexMap, IOMemoryMap *ipccMap
                   gServiceMask, gPdmRequests, gReqs, gReads, (unsigned long long)gReadBytes, gWrites,
                   (unsigned long long)gWriteBytes, gRefused, pending());
         }
-        IOSleep(ms < kEarlyMs ? 2 : 10);
+        // v264: a kept modem is polled a hundred times a second for two minutes more, then twenty times a second
+        // while no packet comes and a hundred while packets come: a poll costs little, but it goes on for hours
+        unsigned pause = ms < kEarlyMs ? 2 : 10;
+        if (gKeep && ms >= liveFrom + 120000 && gGlink.rx_messages == lastRx && ms - lastRxMs > 2000) pause = 50;
+        if (gGlink.rx_messages != lastRx) { lastRx = gGlink.rx_messages; lastRxMs = ms; }
+        IOSleep(pause);
     }
     IOLog("THOR SERVE V237: modem entry samples read=%u skipped=%u\n", gWordReads, gWordSkipped);
     IOLog("THOR SERVE V228: final=%s t=%llums hello=%u assigned=%u version=%u rx=%u tx=%u data=%u dropped=%u corrupt=%u unknown_opens=%u '%s' "
-          "servers=%u mask=%#x pdm=%u rmtfs req=%u rd=%u/%llu wr=%u/%llu refused=%u max_io=%llu dms=%u uim=%u\n",
+          "servers=%u mask=%#x pdm=%u rmtfs req=%u rd=%u/%llu wr=%u/%llu refused=%u max_io=%llu dms=%u uim=%u nas=%u byes=%u del_servers=%u\n",
           reason, (unsigned long long)elapsedMs(began), unsigned(gHello), unsigned(gAssigned), unsigned(gGlink.version_agreed),
           gGlink.rx_messages, gGlink.tx_messages, gGlink.rx_data, gGlink.dropped, gCorrupt, gGlink.unknown_opens, gGlink.unknown_names,
           gServers, gServiceMask, gPdmRequests, gReqs, gReads, (unsigned long long)gReadBytes, gWrites,
-          (unsigned long long)gWriteBytes, gRefused, (unsigned long long)gMaxIoBytes, gDmsAnswered, gUimAnswered);
+          (unsigned long long)gWriteBytes, gRefused, (unsigned long long)gMaxIoBytes, gDmsAnswered, gUimAnswered,
+          gNasAnswered, gByes, gDelServers);
     rfsTeardown();
     return 0;
 }
