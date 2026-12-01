@@ -57,9 +57,11 @@ bool gOn, gHello, gHelloQueued, gAnnounced, gAssigned, gRfsReady, gDmsAsked;
 // SIM it registers on the network as any phone does), and its mode, the SIM and the network are asked again.
 // Nothing else is sent. gSettled is called once the modem's services are up (the audio processor starts then).
 bool gKeep, gSettledCalled, gOnlineSeen;
-unsigned gNasAnswered, gOnlineAsked, gOnlineAt, gOnlineReads, gCardReads, gNasAsks, gByes, gDelServers, gHellos;
+unsigned gNasAnswered, gOnlineAsks, gOnlineAt, gOnlineReads, gCardReads, gNasAsks, gByes, gDelServers, gHellos;
 uint32_t gNasPeer;
-uint64_t gNextCard, gNextNas, gNextMode;
+uint64_t gNextCard, gNextNas, gNextMode, gNextOnline;
+char gDmsModeHex[3 * 48 + 1];         // v267: the parameters of the last Get Operating Mode answer that were logged
+unsigned gDmsModeShown;
 uint16_t gTxn;
 void (*gSettled)();
 uint32_t gDmsPeer, gUimPeer, gServiceMask, gDmsAnswered, gUimAnswered;
@@ -471,8 +473,19 @@ static void qmiAnswer(uint32_t service, uint32_t srcNode, uint32_t srcPort, cons
         ++gDmsAnswered;
         // v264: only the answer to Get Operating Mode (0x2d carries the mode in TLV 1) says that the modem is online
         if (msg == 0x2d && result == 0 && mode == 0) gOnlineSeen = true;
-        if (msg == 0x2e)   // v264: the answer to Set Operating Mode
-            IOLog("THOR SERVE V264: dms set operating mode answered txn=%u result=%u error=%u\n", txn, result, error);
+        // v267: the parameters as they came (at most 48 bytes) with every answer to Set Operating Mode, and with an answer to Get
+        // Operating Mode whose parameters changed.  The one request of v265 was refused three seconds after the services came,
+        // with QMI error 52 (the protocol's list names it DEVICE_NOT_READY).
+        char hex[3 * 48 + 1];
+        unsigned shown = 0;
+        for (uint32_t at = 7; at < 7u + len && at < n && shown < 48; ++at, ++shown) snprintf(hex + 3 * shown, 4, "%02x ", q[at]);
+        hex[3 * shown] = 0;
+        const bool changed = msg == 0x2d && (shown != gDmsModeShown || memcmp(hex, gDmsModeHex, 3 * shown + 1) != 0);
+        if (msg == 0x2e || changed) {
+            if (changed) { memcpy(gDmsModeHex, hex, sizeof hex); gDmsModeShown = shown; }
+            IOLog("THOR SERVE V267: dms answer msg=%#x txn=%u result=%u error=%u parameters=%u shown=%u bytes=%s\n",
+                  msg, txn, result, error, len, shown, hex);
+        }
         IOLog("THOR SERVE V228: dms operating_mode msg=%#x txn=%u result=%u error=%u mode=%u from=%u:%#x\n",
               msg, txn, result, error, mode, srcNode, srcPort);
     } else if (service == kUimService) {
@@ -530,7 +543,7 @@ static void receive(void *, QcomGlinkChannel *, const uint8_t *d, uint32_t n)
         if (type == 3) {
             ++gByes;
             // the modem's node went away: it is asked to go online again once its DMS service is advertised again
-            gOnlineAsked = 0; gOnlineSeen = false;
+            gOnlineAsks = 0; gOnlineSeen = false; gNextOnline = 0;
         } else {
             ++gDelServers;
         }
@@ -612,8 +625,9 @@ static void pump()
     if (gHello && !gAnnounced) { gAnnounced = true; announce(); flush(); }
 }
 
-/* v264 (thor-modem-keep): after the watch. The modem is asked to go online once; then its mode, the SIM and the
-   network are asked again at growing intervals. Every request goes from its own port with a transaction of its own. */
+/* v264 (thor-modem-keep): after the watch. The modem is asked to go online (v267: again and again until it is);
+ * its mode, the SIM and the network are asked again at growing intervals. Every request goes from its own port
+ * with a transaction of its own. */
 static void keep(uint64_t ms)
 {
     static const uint8_t mode[7] = {0, 0, 0, 0x2d, 0, 0, 0};                        // DMS Get Operating Mode
@@ -622,13 +636,19 @@ static void keep(uint64_t ms)
     static const uint8_t online[11] = {0, 0, 0, 0x2e, 0, 4, 0, 0x01, 0x01, 0x00, 0x00};
     static const uint8_t card[7] = {0, 2, 0, 0x2f, 0, 0, 0};                         // UIM Get Card Status
     static const uint8_t serving[7] = {0, 0, 0, 0x24, 0, 0, 0};                      // NAS Get Serving System
-    if (!gOnlineAsked) {
-        if (!gDmsPeer) return;              // asked for when the modem's DMS service is there (again, after a BYE)
-        gOnlineAsked = 1; gOnlineAt = ms; gNextMode = ms + 3000; gNextCard = ms + 15000; gNextNas = ms + 20000;
+    // v267: asked to go online until it is online, as soon as its DMS service is there (again, after a BYE), then every ten
+    // seconds for thirty asks and once a minute after that.  v264 asked once: the phone's modem refused that one request
+    // with QMI error 52.  The mode is read three seconds after every ask.
+    if (gDmsPeer && !gOnlineSeen && ms >= gNextOnline) {
+        if (!gOnlineAsks) { gNextCard = ms + 15000; gNextNas = ms + 20000; }
+        gNextOnline = ms + (gOnlineAsks >= 30 ? 60000 : 10000);
+        gNextMode = ms + 3000;
+        gOnlineAt = ms;
         uint8_t p[11];
         memcpy(p, online, sizeof p); put16(p + 1, ++gTxn);
         (void)send(1, kModem, gDmsPeer, kDmsPort, p, sizeof p);
-        IOLog("THOR SERVE V264: dms set operating mode online sent txn=%u\n", unsigned(gTxn));
+        IOLog("THOR SERVE V267: dms set operating mode online sent txn=%u (ask %u)\n", unsigned(gTxn), gOnlineAsks + 1);
+        ++gOnlineAsks;
     }
     if (gDmsPeer && ms >= gNextMode) {
         gNextMode = ms + (gOnlineSeen ? 60000 : 5000);
