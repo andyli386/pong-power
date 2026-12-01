@@ -33,6 +33,14 @@ constexpr uint32_t kControl = 0xfffffffeu, kApps = 1, kModem = 0;
 // kModem is its QRTR node id (0).  The APPS-to-modem partition was looked up with 0 and never found.
 constexpr uint32_t kSmemModemHost = 1;
 constexpr uint32_t kPdmPort = 0x4002, kRmtfsPort = 0x4001, kDmsPort = 0x4003, kUimPort = 0x4004, kNasPort = 0x4005;
+constexpr uint32_t kTftpPort = 0x4006;   // v273: the file service of the modem (TFTP over QRTR), a probe
+// v273: the TFTP service of linux-msm/tqftpserv is QRTR service 4096, instance 1: what a Linux phone runs for its modem
+// beside rmtfs, and what the modem is never offered here.  The modem refuses to go online for want of its radio
+// software's start (DMS error 52 with the parameter 1); on Linux that software gets its configuration files through
+// that service (mcfg).  So it is announced, and every packet that comes to it is said in the log; nothing is served yet: a
+// request is answered with an error packet, which ends it.
+constexpr uint32_t kTftpService = 4096, kTftpInstance = 1;
+unsigned gTftpRequests, gTftpLogged, gTftpReported;
 constexpr uint32_t kIntentBytes = 0x4400, kIntents = 4, kSector = 512, kFifoBytes = 0x4000;
 constexpr unsigned kMaxReply = 384, kMaxChunk = 128 * 1024, kMaxPart = 16 * 1024 * 1024;
 constexpr uint32_t kVmidHlos = 3, kVmidMssMsa = 15, kPermRw = 0x6;
@@ -154,11 +162,15 @@ static void announce()
 {
     const uint32_t pdm[5] = {4, ThorPdLocator::Service, ThorPdLocator::Instance, kApps, kPdmPort};
     const uint32_t rfs[5] = {4, 14, 0x1, kApps, kRmtfsPort};
+    const uint32_t tftp[5] = {4, kTftpService, kTftpInstance, kApps, kTftpPort};
     const bool a = send(4, kModem, kControl, kControl, reinterpret_cast<const uint8_t *>(pdm), sizeof pdm);
     const bool b = gRfsReady && send(4, kModem, kControl, kControl, reinterpret_cast<const uint8_t *>(rfs), sizeof rfs);
+    const bool c = send(4, kModem, kControl, kControl, reinterpret_cast<const uint8_t *>(tftp), sizeof tftp);
     IOLog("THOR SERVE V228: announced locator=%u service=%#x instance=%#x port=%#x rmtfs=%u service=14 instance=1 port=%#x "
           "buffer=%#llx+%#llx assigned=%u\n", unsigned(a), ThorPdLocator::Service, ThorPdLocator::Instance, kPdmPort,
           unsigned(b), kRmtfsPort, (unsigned long long)gBufPhys, (unsigned long long)gBufBytes, unsigned(gAssigned));
+    IOLog("THOR SERVE V273: tftp announced=%u service=%u instance=%u port=%#x (a probe: a request is said and refused)\n",
+          unsigned(c), kTftpService, kTftpInstance, kTftpPort);
 }
 
 /* SERVREG locator: which protection domains provide a service. Thor's table is its own modem_a registry. */
@@ -503,6 +515,28 @@ static void qmiAnswer(uint32_t service, uint32_t srcNode, uint32_t srcPort, cons
               msg, txn, result, error, len, shown, hex);
     }
 }
+/* v273: a packet to the file service.  TFTP numbers are big-endian: 1 a read request, 2 a write request, then the name of
+ * the file and its options as text with closing zeros.  A request is said (at most sixteen) and refused: an error packet (5,
+ * code 1: file not found) ends the transfer on the modem's side. */
+static void tftpHandle(uint32_t srcNode, uint32_t srcPort, const uint8_t *q, uint32_t n)
+{
+    if (n < 2) { ++gTftpRequests; return; }
+    const unsigned opcode = unsigned(q[0]) << 8 | q[1];
+    ++gTftpRequests;
+    if (gTftpLogged++ < 16) {
+        char text[160];
+        unsigned at = 0;
+        for (uint32_t i = 2; i < n && at + 1 < sizeof text; ++i)
+            text[at++] = q[i] >= 0x20 && q[i] < 0x7f ? static_cast<char>(q[i]) : (q[i] ? '#' : '|');
+        text[at] = 0;
+        IOLog("THOR SERVE V273: tftp request %u opcode=%u from %u:%#x bytes=%u: %s\n", gTftpLogged, opcode, srcNode, srcPort, n, text);
+    }
+    if (opcode == 1 || opcode == 2) {
+        static const uint8_t refused[] = {0, 5, 0, 1, 'n', 'o', 't', ' ', 's', 'e', 'r', 'v', 'e', 'd', 0};
+        (void)send(1, srcNode, srcPort, kTftpPort, refused, sizeof refused);
+    }
+}
+
 static void receive(void *, QcomGlinkChannel *, const uint8_t *d, uint32_t n)
 {
     if (n < 32) { ++gDataLogged; return; }
@@ -517,6 +551,7 @@ static void receive(void *, QcomGlinkChannel *, const uint8_t *d, uint32_t n)
         if (h[7] == kDmsPort) { qmiAnswer(kDmsService, h[2], h[3], d + 32, h[5]); return; }
         if (h[7] == kUimPort) { qmiAnswer(kUimService, h[2], h[3], d + 32, h[5]); return; }
         if (h[7] == kNasPort) { qmiAnswer(kNasService, h[2], h[3], d + 32, h[5]); return; }   // v264
+        if (h[7] == kTftpPort) { tftpHandle(h[2], h[3], d + 32, h[5]); return; }            // v273
         if (gDataLogged++ < 12)
             IOLog("THOR SERVE V228: qrtr data to AP port %#x from %u:%#x size=%u\n", h[7], h[2], h[3], h[5]);
         return;
@@ -756,6 +791,10 @@ static int run(IOMemoryMap *smemMap, IOMemoryMap *mutexMap, IOMemoryMap *ipccMap
                   gGlink.rx_data, gGlink.unknown_opens, gGlink.unknown_names, gIpcrtr && gIpcrtr->up ? 1u : 0u, gCtlLogged,
                   gServiceMask, gPdmRequests, gReqs, gReads, (unsigned long long)gReadBytes, gWrites,
                   (unsigned long long)gWriteBytes, gRefused, pending());
+            if (gTftpRequests != gTftpReported) {   // v273: how many packets came to the file service
+                gTftpReported = gTftpRequests;
+                IOLog("THOR SERVE V273: t=%llums tftp requests=%u\n", (unsigned long long)ms, gTftpRequests);
+            }
         }
         // v264: a kept modem is polled a hundred times a second for two minutes more, then twenty times a second
         // while no packet comes and a hundred while packets come: a poll costs little, but it goes on for hours
@@ -772,6 +811,7 @@ static int run(IOMemoryMap *smemMap, IOMemoryMap *mutexMap, IOMemoryMap *ipccMap
           gServers, gServiceMask, gPdmRequests, gReqs, gReads, (unsigned long long)gReadBytes, gWrites,
           (unsigned long long)gWriteBytes, gRefused, (unsigned long long)gMaxIoBytes, gDmsAnswered, gUimAnswered,
           gNasAnswered, gByes, gDelServers);
+    IOLog("THOR SERVE V273: final tftp requests=%u\n", gTftpRequests);
     rfsTeardown();
     return 0;
 }

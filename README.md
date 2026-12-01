@@ -85,3 +85,17 @@ Immediately before signed PAS4 authentication, the driver checks the current AP 
 ### Thor v206 staged BCM sampling
 
 At the PAS auth gate the shared power driver samples enabled sleep and wake commands from APSS DRV2 TCS3–6. It validates the observed v2.7 geometry and the six CMD DB addresses, reads commands twice under the AP power lock, and reports unstable, unsupported and duplicate entries. An unobserved resource has unknown state. This samples queued messages only. The active vote and owner admission continue to use their own inputs.
+
+## Thor v273: a TFTP file service announced as a probe
+
+`ThorMssServe.inc` announces, beside the SERVREG locator and rmtfs, a TFTP file service (QRTR service 4096,
+instance 1, port 0x4006): what linux-msm/tqftpserv is on a Linux phone and what the community's pong-baseband
+announces, through which the modem reads the files of its configuration (mcfg) under
+`/readonly/firmware/image/...` and `/readonly/vendor/firmware_mnt/image/...` from the modem partition. Thor's
+modem comes up whole and refuses to go online (DMS answers error 52: the physical initialization of its RF
+software), and in the log of v269 it looked nothing up, because nothing had told it that such a service exists.
+A request is logged (at most sixteen: the opcode, the file's name and its options) and refused with an error
+packet: nothing is served, nothing on the phone's storage is read or written, and no state-changing QMI message
+is sent. Lines: `THOR SERVE V273: tftp announced=1 service=4096 instance=1 port=0x4006`,
+`THOR SERVE V273: tftp request <n> opcode=<n> ...` and `THOR SERVE V273: tftp requests=<n>`. The harness is
+`thor/tests/serve` of the device repository (78 checks). Built and checked on the Mac only; not yet run on a phone.
