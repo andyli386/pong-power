@@ -530,12 +530,17 @@ static void qmiAnswer(uint32_t service, uint32_t srcNode, uint32_t srcPort, cons
 constexpr uint32_t kTftpTransfer = 0x4010;
 constexpr unsigned kTftpSessions = 4, kTftpBlock = 512, kTftpPacket = kTftpBlock + 4, kTftpPath = 96;
 constexpr unsigned kTftpFiles = 8, kTftpFileMost = 64 * 1024;
+/* v279: the files of the modem's firmware volume (/readonly/firmware/...), kept whole, four of them, 4 MiB each, 8 MiB in all */
+constexpr unsigned kTftpFirmwareSlots = 4, kTftpFirmwareMost = 4 * 1024 * 1024, kTftpFirmwareHeld = 8 * 1024 * 1024;
+extern "C" int thor_modem_file_size(const char *path, uint64_t *bytes);
+extern "C" int thor_modem_file_read(const char *path, uint64_t offset, void *dst, uint32_t *bytes);
 constexpr unsigned kTftpTimeoutMs = 2000, kTftpTries = 5, kTftpLifeMs = 30000, kTftpLines = 16;
 constexpr int kErrNoEntry = 2;
 
-struct TftpFile { bool used; char name[kTftpPath]; uint8_t *data; uint32_t bytes, allocated; };
+struct TftpFile { bool used; char name[kTftpPath]; uint8_t *data; uint32_t bytes, allocated; uint64_t used_at; };
 struct TftpTransfer {
     bool used, write, pending, retiring, done, terminal, oack, error;
+    bool firmware;                         /* v279: its file is one of the firmware volume's, not of the store */
     uint32_t node, port, sequence, block, timeout, tries, options;
     unsigned repeats;                      /* how many times the client's last block came again since the transfer moved */
     uint64_t offset, remaining, deadline, life;
@@ -546,6 +551,9 @@ struct TftpTransfer {
 };
 TftpTransfer gTftp[kTftpSessions];
 TftpFile gTftpFiles[kTftpFiles];
+TftpFile gTftpVolume[kTftpFirmwareSlots];        /* v279: whole files of the modem's firmware volume */
+uint32_t gTftpVolumeHeld;
+unsigned gTftpVolumeLines, gTftpVolumeFiles;
 unsigned gTftpRequests, gTftpLines, gTftpFirmware, gTftpReads, gTftpWrites, gTftpReadDone, gTftpWriteDone;
 unsigned gTftpErrors, gTftpDropped, gTftpAgain, gTftpRetired;
 uint64_t gTftpReported[2];
@@ -591,26 +599,120 @@ static int tftpPath(const char *in, char *out, unsigned cap)
     static const char *const firmware[] = {"/readonly/firmware/image/", "/readonly/vendor/firmware_mnt/image/",
                                            "/readonly/vendor/firmware/", "/readonly/firmware/"};
     const char *rest = nullptr;
+    bool volume = false;
     if (!strncmp(in, "/readwrite/", 11)) rest = in + 11;
     else if (!strncmp(in, "readwrite/", 10)) rest = in + 10;
     else {
         for (const char *prefix : firmware) {
             const unsigned bytes = unsigned(strlen(prefix));
-            if (!strncmp(in, prefix, bytes) || !strncmp(in, prefix + 1, bytes - 1)) return 0;
+            if (!strncmp(in, prefix, bytes)) { rest = in + bytes; volume = true; break; }
+            if (!strncmp(in, prefix + 1, bytes - 1)) { rest = in + bytes - 1; volume = true; break; }
         }
-        return -1;
+        if (!rest) return -1;
     }
     unsigned n = 0;
-    for (; rest[n]; ++n) {
-        const char c = rest[n];
-        const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
-        if (!plain || n + 1 >= cap) return -1;     /* the store has no directories, and no name may climb out of it */
-        out[n] = c;
+    if (volume) {
+        /* every prefix names a place under the firmware volume's image directory: what follows it is the path there */
+        if (strncmp(rest, "image/", 6)) {
+            static const char image[] = "image/";
+            if (sizeof image - 1 >= cap) return -1;
+            memcpy(out, image, sizeof image - 1);
+            n = sizeof image - 1;
+        }
+        unsigned segment = 0;               /* the length of the segment being written, of the volume's path */
+        for (unsigned k = 0; rest[k]; ++k) {
+            const char c = rest[k];
+            if (c == '/') {
+                if (!segment) return -1;    /* an empty segment */
+                out[n++] = c;
+                if (n + 1 >= cap) return -1;
+                segment = 0;
+                continue;
+            }
+            const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+            if (!plain || n + 1 >= cap) return -1;
+            out[n++] = c;
+            ++segment;
+        }
+        if (!segment) return -1;            /* the path ends with a slash */
+        /* a segment that is "." or ".." climbs out, or names a directory itself */
+        unsigned start = 0;
+        for (unsigned k = 0; ; ++k) {
+            if (rest[k] == '/' || rest[k] == 0) {
+                const unsigned length = k - start;
+                const bool dot = length == 1 && rest[start] == '.';
+                const bool up = length == 2 && rest[start] == '.' && rest[start + 1] == '.';
+                if (dot || up) return -1;
+                if (!rest[k]) break;
+                start = k + 1;
+            }
+        }
+        if (!n) return -1;
+    } else {
+        for (; rest[n]; ++n) {
+            const char c = rest[n];
+            const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+            if (!plain || n + 1 >= cap) return -1;     /* the store has no directories, and no name may climb out of it */
+            out[n] = c;
+        }
+        if (n <= 2 && out[0] == '.' && (n == 1 || out[1] == '.')) return -1;
+        if (!n) return -1;
     }
     out[n] = 0;
-    if (n <= 2 && out[0] == '.' && (n == 1 || out[1] == '.')) return -1;   /* "." and ".." */
-    return n ? 1 : -1;
+    return volume ? 2 : 1;
 }
+/* v279: a whole file of the modem's firmware volume, read through the storage driver; -1 when it cannot be had. */
+static int tftpVolumeOpen(const char *name)
+{
+    for (unsigned i = 0; i < kTftpFirmwareSlots; ++i) {
+        if (gTftpVolume[i].used && !strcmp(gTftpVolume[i].name, name)) {
+            gTftpVolume[i].used_at = tftpNow();
+            return int(i);
+        }
+    }
+    uint64_t bytes = 0;
+    if (thor_modem_file_size(name, &bytes) || !bytes || bytes > kTftpFirmwareMost) return -1;
+    unsigned slot = kTftpFirmwareSlots;
+    for (unsigned i = 0; i < kTftpFirmwareSlots && slot == kTftpFirmwareSlots; ++i) {
+        if (!gTftpVolume[i].used) slot = i;
+    }
+    while (slot == kTftpFirmwareSlots) {    /* the file used longest ago gives way */
+        unsigned oldest = 0;
+        for (unsigned i = 1; i < kTftpFirmwareSlots; ++i) {
+            if (gTftpVolume[i].used_at < gTftpVolume[oldest].used_at) oldest = i;
+        }
+        if (gTftpVolume[oldest].data) IOFreeData(gTftpVolume[oldest].data, gTftpVolume[oldest].allocated);
+        gTftpVolumeHeld -= gTftpVolume[oldest].allocated;
+        bzero(&gTftpVolume[oldest], sizeof gTftpVolume[oldest]);
+        slot = oldest;
+    }
+    if (gTftpVolumeHeld + bytes > kTftpFirmwareHeld) return -1;
+    uint8_t *data = static_cast<uint8_t *>(IOMallocData(size_t(bytes)));
+    if (!data) return -1;
+    uint64_t at = 0;
+    while (at < bytes) {
+        uint32_t want = unsigned(bytes - at < 32768 ? bytes - at : 32768);
+        const int error = thor_modem_file_read(name, at, data + at, &want);
+        if (error || !want) { IOFreeData(data, size_t(bytes)); return -1; }
+        at += want;
+    }
+    TftpFile &file = gTftpVolume[slot];
+    bzero(&file, sizeof file);
+    file.used = true;
+    (void)snprintf(file.name, sizeof file.name, "%s", name);
+    file.data = data;
+    file.bytes = uint32_t(bytes);
+    file.allocated = uint32_t(bytes);
+    file.used_at = tftpNow();
+    gTftpVolumeHeld += uint32_t(bytes);
+    ++gTftpVolumeFiles;
+    if (gTftpVolumeLines < 24) {
+        ++gTftpVolumeLines;
+        IOLog("THOR SERVE V279: the modem's file %s is served from its firmware volume (%u KiB)\n", name, unsigned(bytes >> 10));
+    }
+    return int(slot);
+}
+
 static int tftpFind(const char *name)
 {
     for (unsigned i = 0; i < kTftpFiles; ++i) {
@@ -622,6 +724,14 @@ static int tftpFind(const char *name)
  * again, or a new one (ENOMEM when all eight are taken).  A write that declares more than a file holds is refused. */
 static int tftpOpen(TftpTransfer &t, uint64_t declared)
 {
+    if (t.firmware) {                      /* v279: a read of the firmware volume's files; they are not written */
+        if (t.write) return kErrNoEntry;
+        const int at = tftpVolumeOpen(t.name);
+        if (at < 0) return kErrNoEntry;
+        t.file = at;
+        t.remaining = gTftpVolume[at].bytes;
+        return 0;
+    }
     if (t.write && declared && declared > kTftpFileMost) return kErrTooBig;   /* before anything is made for it */
     int at = tftpFind(t.name);
     if (!t.write) {
@@ -692,7 +802,7 @@ static void tftpRefuse(TftpTransfer &t, unsigned code, const char *why)
 }
 static void tftpData(TftpTransfer &t)
 {
-    const TftpFile &f = gTftpFiles[t.file];
+    const TftpFile &f = t.firmware ? gTftpVolume[t.file] : gTftpFiles[t.file];
     const uint32_t wanted = t.remaining < t.block ? uint32_t(t.remaining) : t.block;
     tftpPut16(t.packet, 3);
     tftpPut16(t.packet + 2, t.sequence);
@@ -760,12 +870,13 @@ static void tftpRequest(uint32_t srcNode, uint32_t srcPort, const uint8_t *q, ui
     if (strcmp(mode, "octet")) { tftpRefuse(t, 4, "a mode that is not octet"); return; }
     char name[kTftpPath];
     const int kind = tftpPath(asked, name, sizeof name);
-    if (kind == 0) {
+    if (kind < 0) { tftpRefuse(t, 2, "a name outside the store"); return; }
+    t.firmware = kind == 2;
+    if (t.firmware && t.write) {
         ++gTftpFirmware;
-        tftpRefuse(t, t.write ? 2 : 1, t.write ? "a write under the directories of the firmware, which are not served" : "a file of the firmware: none is served yet");
+        tftpRefuse(t, 2, "a write under the directories of the firmware, which are not written");
         return;
     }
-    if (kind < 0) { tftpRefuse(t, 2, "a name outside the store"); return; }
     (void)snprintf(t.name, sizeof t.name, "%s", name);
     uint64_t declared = 0, seek = 0, readSize = 0;
     uint32_t options = 0;
@@ -825,13 +936,15 @@ static void tftpRequest(uint32_t srcNode, uint32_t srcPort, const uint8_t *q, ui
     t.options = options;
     if (gTftpLines < kTftpLines) {
         ++gTftpLines;
-        IOLog("THOR SERVE V274: tftp request %u: a %s of /readwrite/%s from %u:%#x (%u bytes of request; options %#x; block %u)\n",
-              gTftpRequests, t.write ? "write" : "read", t.name, srcNode, srcPort, n, options, t.block);
+        IOLog("THOR SERVE V274: tftp request %u: a %s of %s%s from %u:%#x (%u bytes of request; options %#x; block %u)\n",
+              gTftpRequests, t.write ? "write" : "read", t.firmware ? "/readonly/firmware/" : "/readwrite/", t.name, srcNode, srcPort, n, options, t.block);
     }
     const int error = tftpOpen(t, declared);
     if (error) {
+        if (t.firmware) ++gTftpFirmware;
         tftpRefuse(t, error == kErrNoEntry ? 1 : error == kErrTooBig ? 3 : 2,
-                   error == kErrNoEntry ? "no such file" : error == kErrTooBig ? "more than a file of the store holds" : "the store has no room");
+                   error == kErrNoEntry ? (t.firmware ? "not in the modem's firmware volume" : "no such file") :
+                   error == kErrTooBig ? "more than a file of the store holds" : "the store has no room");
         return;
     }
     if (!t.write && seek > t.remaining) { tftpRefuse(t, 2, "a place beyond the file"); return; }
@@ -978,6 +1091,11 @@ static void tftpReset()
 }
 static void tftpTeardown()
 {
+    for (auto &file : gTftpVolume) {
+        if (file.data) IOFreeData(file.data, file.allocated);
+        bzero(&file, sizeof file);
+    }
+    gTftpVolumeHeld = 0;
     tftpReset();
     for (auto &f : gTftpFiles) {
         if (f.data) IOFreeData(f.data, f.allocated);
@@ -995,9 +1113,9 @@ static unsigned tftpFilesHeld()
 static void tftpReport(uint64_t ms)
 {
     const unsigned sum = gTftpRequests + gTftpReadDone + gTftpWriteDone + gTftpErrors + gTftpDropped + gTftpAgain;
-    if (sum == gTftpReported[0] && gTftpReadBytes + gTftpWriteBytes == gTftpReported[1]) return;
+    if (sum == gTftpReported[0] && gTftpReadBytes + gTftpWriteBytes + gTftpVolumeHeld == gTftpReported[1]) return;
     gTftpReported[0] = sum;
-    gTftpReported[1] = gTftpReadBytes + gTftpWriteBytes;
+    gTftpReported[1] = gTftpReadBytes + gTftpWriteBytes + gTftpVolumeHeld;
     IOLog("THOR SERVE V274: t=%llums tftp requests=%u reads=%u done=%u writes=%u done=%u firmware=%u errors=%u dropped=%u "
           "again=%u retired=%u; read %llu B, written %llu B; files=%u held=%u KiB; last error %u\n",
           (unsigned long long)ms, gTftpRequests, gTftpReads, gTftpReadDone, gTftpWrites, gTftpWriteDone, gTftpFirmware, gTftpErrors,
