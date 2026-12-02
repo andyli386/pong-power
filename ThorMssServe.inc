@@ -528,12 +528,11 @@ static void qmiAnswer(uint32_t service, uint32_t srcNode, uint32_t srcPort, cons
  * "not found", as a Linux phone answers that has no such files, until the modem partition is read for them.  Nothing
  * else of the phone's storage is reached and nothing is written to it. */
 constexpr uint32_t kTftpTransfer = 0x4010;
-constexpr unsigned kTftpSessions = 4, kTftpBlock = 512, kTftpPacket = kTftpBlock + 4, kTftpPath = 96;
+constexpr unsigned kTftpSessions = 4, kTftpBlock = 512, kTftpPacket = kTftpBlock + 4, kTftpPath = 160;
 constexpr unsigned kTftpFiles = 8, kTftpFileMost = 64 * 1024;
 /* v279: the files of the modem's firmware volume (/readonly/firmware/...), kept whole, four of them, 4 MiB each, 8 MiB in all */
 constexpr unsigned kTftpFirmwareSlots = 4, kTftpFirmwareMost = 4 * 1024 * 1024, kTftpFirmwareHeld = 8 * 1024 * 1024;
-extern "C" int thor_modem_file_size(const char *path, uint64_t *bytes);
-extern "C" int thor_modem_file_read(const char *path, uint64_t offset, void *dst, uint32_t *bytes);
+extern "C" int thor_modem_file_load(const char *path, void *dst, uint32_t cap, uint32_t *bytes);
 constexpr unsigned kTftpTimeoutMs = 2000, kTftpTries = 5, kTftpLifeMs = 30000, kTftpLines = 16;
 constexpr int kErrNoEntry = 2;
 
@@ -662,49 +661,66 @@ static int tftpPath(const char *in, char *out, unsigned cap)
     return volume ? 2 : 1;
 }
 /* v279: a whole file of the modem's firmware volume, read through the storage driver; -1 when it cannot be had. */
+static bool tftpVolumeName(const char *a, const char *b)
+{
+    unsigned i = 0;
+    for (; a[i] && b[i]; ++i) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = char(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = char(y - 'A' + 'a');
+        if (x != y) return false;
+    }
+    return !a[i] && !b[i];
+}
+
+/* Is a live transfer reading this slot?  A file a client is in the middle of may not be let go: on v279's first draft
+ * the oldest slot was freed and reused under a reading transfer (an out-of-bounds read, or a null one). */
+static bool tftpVolumeBusy(unsigned slot)
+{
+    for (const auto &t : gTftp) {
+        if (t.used && !t.retiring && t.firmware && t.file == int(slot)) return true;
+    }
+    return false;
+}
+
 static int tftpVolumeOpen(const char *name)
 {
     for (unsigned i = 0; i < kTftpFirmwareSlots; ++i) {
-        if (gTftpVolume[i].used && !strcmp(gTftpVolume[i].name, name)) {
+        if (gTftpVolume[i].used && tftpVolumeName(gTftpVolume[i].name, name)) {
             gTftpVolume[i].used_at = tftpNow();
             return int(i);
         }
     }
-    uint64_t bytes = 0;
-    if (thor_modem_file_size(name, &bytes) || !bytes || bytes > kTftpFirmwareMost) return -1;
     unsigned slot = kTftpFirmwareSlots;
     for (unsigned i = 0; i < kTftpFirmwareSlots && slot == kTftpFirmwareSlots; ++i) {
         if (!gTftpVolume[i].used) slot = i;
     }
-    while (slot == kTftpFirmwareSlots) {    /* the file used longest ago gives way */
-        unsigned oldest = 0;
-        for (unsigned i = 1; i < kTftpFirmwareSlots; ++i) {
-            if (gTftpVolume[i].used_at < gTftpVolume[oldest].used_at) oldest = i;
+    if (slot == kTftpFirmwareSlots) {      /* the file used longest ago gives way, unless a transfer reads it */
+        unsigned oldest = kTftpFirmwareSlots;
+        for (unsigned i = 0; i < kTftpFirmwareSlots; ++i) {
+            if (tftpVolumeBusy(i)) continue;
+            if (oldest == kTftpFirmwareSlots || gTftpVolume[i].used_at < gTftpVolume[oldest].used_at) oldest = i;
         }
-        if (gTftpVolume[oldest].data) IOFreeData(gTftpVolume[oldest].data, gTftpVolume[oldest].allocated);
-        gTftpVolumeHeld -= gTftpVolume[oldest].allocated;
-        bzero(&gTftpVolume[oldest], sizeof gTftpVolume[oldest]);
+        if (oldest == kTftpFirmwareSlots) return -1;   /* every slot is read by a transfer: the file waits */
         slot = oldest;
     }
-    if (gTftpVolumeHeld + bytes > kTftpFirmwareHeld) return -1;
-    uint8_t *data = static_cast<uint8_t *>(IOMallocData(size_t(bytes)));
-    if (!data) return -1;
-    uint64_t at = 0;
-    while (at < bytes) {
-        uint32_t want = unsigned(bytes - at < 32768 ? bytes - at : 32768);
-        const int error = thor_modem_file_read(name, at, data + at, &want);
-        if (error || !want) { IOFreeData(data, size_t(bytes)); return -1; }
-        at += want;
+    if (gTftpVolumeHeld + kTftpFirmwareMost > kTftpFirmwareHeld) {   /* four slots at most: 8 MiB is exactly two of 4 MiB */
+        return -1;
     }
+    uint8_t *data = static_cast<uint8_t *>(IOMallocData(kTftpFirmwareMost));
+    if (!data) return -1;
+    uint32_t bytes = 0;
+    const int error = thor_modem_file_load(name, data, kTftpFirmwareMost, &bytes);
+    if (error || !bytes) { IOFreeData(data, kTftpFirmwareMost); return -1; }
     TftpFile &file = gTftpVolume[slot];
     bzero(&file, sizeof file);
     file.used = true;
     (void)snprintf(file.name, sizeof file.name, "%s", name);
     file.data = data;
-    file.bytes = uint32_t(bytes);
-    file.allocated = uint32_t(bytes);
+    file.bytes = bytes;
+    file.allocated = kTftpFirmwareMost;
     file.used_at = tftpNow();
-    gTftpVolumeHeld += uint32_t(bytes);
+    gTftpVolumeHeld += kTftpFirmwareMost;
     ++gTftpVolumeFiles;
     if (gTftpVolumeLines < 24) {
         ++gTftpVolumeLines;
@@ -804,6 +820,10 @@ static void tftpData(TftpTransfer &t)
 {
     const TftpFile &f = t.firmware ? gTftpVolume[t.file] : gTftpFiles[t.file];
     const uint32_t wanted = t.remaining < t.block ? uint32_t(t.remaining) : t.block;
+    if (!f.data || t.offset > f.bytes || wanted > f.bytes - t.offset) {   /* v279: a file that is not there, or a place past it */
+        tftpRefuse(t, 0, "the file's data is gone or the place is past it");
+        return;
+    }
     tftpPut16(t.packet, 3);
     tftpPut16(t.packet + 2, t.sequence);
     if (wanted) memcpy(t.packet + 4, f.data + t.offset, wanted);
