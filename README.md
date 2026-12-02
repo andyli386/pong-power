@@ -113,7 +113,8 @@ Lines: `THOR SERVE V274: tftp announced=1 service=4096 instance=1 port=0x4006 (s
 request <n>: a <read | write> of /readwrite/<name> from <node>:<port> (...)` and `... refused with error <n> (<why>)` (at
 most sixteen lines), `THOR SERVE V274: t=<ms>ms tftp requests=<n> reads=<n> done=<n> writes=<n> done=<n> firmware=<n>
 errors=<n> dropped=<n> ...` when anything changed, and a final line. The harness is `thor/tests/serve` of the device
-repository (219 checks; 29 of them are undone one at a time by a scratch copy of the engine in `negatives.sh`, and each
-undo fails the checks it guards). Three independent readings read the engine (the second read the kernel beside it, the
-third the kernel's storm rules and the engine's last revisions); their findings are the changes above. Built and checked on
-the Mac only; whether the modem goes further once its check file is served is not yet known on a phone.
+repository (219 checks; 28 of the engine's changes are undone one at a time by a scratch copy of the engine in
+`negatives.sh`, and each undo fails the checks it guards). Three independent readings read the engine (the second read
+the kernel beside it, the third the kernel's storm rules and the engine's last revisions); their findings are the changes
+above. Built and checked on the Mac only; whether the modem goes further once its check file is served is not yet known
+on a phone.
