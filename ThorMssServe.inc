@@ -648,17 +648,36 @@ static int tftpPath(const char *in, char *out, unsigned cap)
         }
         if (!n) return -1;
     } else {
+        /* v280: the store's names may have the directories the modem writes (on v277 it wrote /readwrite/ota_firewall/ruleset
+         * and was refused); the store keeps them as one key, and no segment may be empty or climb out */
+        unsigned segment = 0;
         for (; rest[n]; ++n) {
             const char c = rest[n];
+            if (c == '/') {
+                if (!segment || n + 1 >= cap) return -1;
+                out[n] = c;
+                segment = 0;
+                continue;
+            }
             const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
-            if (!plain || n + 1 >= cap) return -1;     /* the store has no directories, and no name may climb out of it */
+            if (!plain || n + 1 >= cap) return -1;
             out[n] = c;
+            ++segment;
         }
-        if (n <= 2 && out[0] == '.' && (n == 1 || out[1] == '.')) return -1;
-        if (!n) return -1;
+        if (!segment) return -1;
+        out[n] = 0;
+        for (unsigned start = 0, k = 0; k <= n; ++k) {
+            if (out[k] == '/' || out[k] == 0) {
+                const unsigned length = k - start;
+                if ((length == 1 && out[start] == '.') || (length == 2 && out[start] == '.' && out[start + 1] == '.')) return -1;
+                if (!out[k]) break;
+                start = k + 1;
+            }
+        }
+        return 1;
     }
     out[n] = 0;
-    return volume ? 2 : 1;
+    return 2;
 }
 /* v279: a whole file of the modem's firmware volume, read through the storage driver; -1 when it cannot be had. */
 static bool tftpVolumeName(const char *a, const char *b)
